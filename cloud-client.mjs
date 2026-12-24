@@ -58,7 +58,8 @@ const DEFAULT_TURN_TIMEOUT_MS = 900_000;
 const PLAIN_WORKER_MAX_TURNS = 12;
 const PLAIN_WORKER_MAX_BYTES = 12_000;
 const DEFAULT_IDLE_SLEEP_MS = 5 * 60 * 1000;
-const SLEEP_SETTLE_GUARD_MS = 6_500;
+const SLEEP_SETTLE_GUARD_MS = 9_000;
+const MAX_RECYCLED_SLOT_AGE_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_PROTOCOL_REFRESH_TURNS = 20;
 const DEFAULT_MAX_SLOT_TURNS = 100;
 
@@ -633,7 +634,12 @@ export class DevinCloudClient {
         const sid = String(slot.sessionId);
         if (seenActive.has(sid)) continue;
         const turns = Number(slot.slotTurns) || 0;
-        if (turns >= maxTurns || this.sessions.size + this.recycledSlots.length >= limit) {
+        const slotLastUsed = Number(slot.lastUsedAt) || 0;
+        if (
+          turns >= maxTurns ||
+          (slotLastUsed > 0 && now - slotLastUsed > MAX_RECYCLED_SLOT_AGE_MS) ||
+          this.sessions.size + this.recycledSlots.length >= limit
+        ) {
           this._staleSessionIdsToArchive.push(sid);
           continue;
         }
@@ -1636,6 +1642,7 @@ export class DevinCloudClient {
       let promptAccepted = false;
       let pendingIdleStopReason = null;
       let started = false;
+      let sawWorking = false;
       let gotMessage = false;
       let allText = "";
       let allThought = "";
@@ -1862,6 +1869,18 @@ export class DevinCloudClient {
         handle: (update) => {
           armActivityTimer();
           const kind = update?.sessionUpdate;
+          const eventType = update?._meta?.["cognition.ai/eventType"];
+          const statusEnum = update?._meta?.["cognition.ai/statusEnum"];
+          if (eventType === "devin_suspended") {
+            // Asynchronous suspension from a prior sleepSession() call must
+            // never prematurely terminate the new turn.
+            return;
+          }
+          if (eventType === "status_update" && statusEnum === "working") {
+            started = true;
+            sawWorking = true;
+            return;
+          }
           if (kind === "user_message_chunk" || kind === "user_message") {
             started = true;
             return;
@@ -1882,13 +1901,13 @@ export class DevinCloudClient {
                 finish(update.stopReason);
               } else if (started && Boolean(update.stopReason)) {
                 // When Devin rejects `session/prompt` (e.g. -32001 concurrent
-                // session limit), it emits `state_update: idle (refusal)` right
-                // BEFORE the JSON-RPC error response arrives. Wait until the
-                // `session/prompt` RPC settles before concluding an empty turn
-                // so real RPC errors are never swallowed!
-                if (promptAccepted) {
+                // session limit) or finishes an async prior suspension, it can
+                // emit `state_update: idle` with 0 output before our prompt
+                // actually runs or errors. Only accept an empty idle once the
+                // RPC has accepted AND either refusal occurred or agent worked.
+                if (promptAccepted && (sawWorking || update.stopReason === "refusal")) {
                   finish(update.stopReason);
-                } else {
+                } else if (!promptAccepted) {
                   pendingIdleStopReason = update.stopReason;
                 }
               }
@@ -2319,7 +2338,11 @@ export class DevinCloudClient {
                 // send ONLY the newly appended transcript entries as a delta!
                 const commonLen = findCommonMessagePrefixLength(existing.sentPrefixHashes, messageHashes);
                 const overlapRatio = commonLen / existing.sentPrefixHashes.length;
-                if (commonLen >= 2 && commonLen < canonical.messages.length && overlapRatio >= 0.75) {
+                if (
+                  commonLen >= 2 &&
+                  commonLen < canonical.messages.length &&
+                  (overlapRatio >= 0.65 || commonLen >= existing.sentPrefixHashes.length - 1)
+                ) {
                   const deltaMessages = canonical.messages.slice(commonLen);
                   const candidate = compileDeltaPrompt(
                     canonical,
@@ -2690,6 +2713,22 @@ export class DevinCloudClient {
           }
         }
         flushBufferedRequiredText();
+
+        // Safety net: if a reused, recycled, or freshly woken slot unexpectedly
+        // returned 0 text AND 0 tool calls before anything was streamed to the
+        // caller (e.g. mid-suspend race), retire that slot and trigger one clean
+        // retry on a fresh session instead of handing an empty response to the agent.
+        if (
+          !parsed.text.trim() &&
+          parsed.toolCalls.length === 0 &&
+          !emittedAnything &&
+          (reusedSession || recycledSlot || wokeFromSleep) &&
+          rawResult.stopReason !== "refusal"
+        ) {
+          const emptyErr = new Error("Devin Cloud returned an empty response on a reused/woken session");
+          emptyErr._emptyReusedTurn = true;
+          throw emptyErr;
+        }
 
         entry.nativeTurn = null;
         entry.busy = false;

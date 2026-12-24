@@ -943,6 +943,65 @@ test("v0.7.0 idle auto-sleep frees slots while preserving wakeable delta session
   client.close();
 });
 
+test("v0.7.1 recovers cleanly when a woken/recycled slot returns an empty turn before first byte", async () => {
+  const client = new DevinCloudClient({
+    token: "dummy",
+    orgId: "org-empty-recover",
+    sessionStorePath: null,
+  });
+  let createCalls = 0;
+  let sendCalls = 0;
+  client.connect = async () => {};
+  client.createSession = async () => {
+    createCalls += 1;
+    return {
+      sessionId: `fresh_${createCalls}`,
+      configOptions: [{ configId: "devin_version", options: [{ value: "devin-opus-5-6-fast" }] }],
+    };
+  };
+  client.setSessionModel = async () => {};
+  client.switchSessionModel = async () => {};
+  client.archiveSession = async () => {};
+  client.sleepSession = async () => {};
+
+  // Pre-seed a standby sleeping recycled slot that misbehaves with an empty response
+  client.recycledSlots.push({
+    sessionId: "slot_stale_empty",
+    modelValue: "devin-opus-5-6-fast",
+    slotTurns: 5,
+    slept: true,
+    sleepingAt: Date.now() - 20_000,
+    seenMessageIds: new Set(),
+    lastUsedAt: Date.now() - 60_000,
+  });
+
+  client._sendChunkedPrompt = async ({ sessionId, onText }) => {
+    sendCalls += 1;
+    if (sessionId === "slot_stale_empty") {
+      // Simulate empty mid-suspend race turn
+      return { text: "", thought: "", stopReason: "end_turn", messageIds: new Set() };
+    }
+    onText?.("RECOVERED_CLEANLY");
+    return { text: "RECOVERED_CLEANLY", thought: "", stopReason: "end_turn", messageIds: new Set(["m2"]) };
+  };
+
+  const res = await client.chatBridged({
+    model: resolveCloudModel("claude-opus-5.6-fast"),
+    canonical: {
+      system: "Sys",
+      messages: [{ role: "user", text: "Hello", images: [] }],
+      tools: [],
+      toolChoice: { mode: "auto", name: null },
+      sessionHint: "recover-empty",
+    },
+  });
+  assert.equal(sendCalls, 2);
+  assert.equal(createCalls, 1);
+  assert.equal(res.sessionId, "fresh_1");
+  assert.equal(res.text, "RECOVERED_CLEANLY");
+  client.close();
+});
+
 test("compileFullPrompt includes custom randomized tool tags consistently", () => {
   const tag = createToolTagPair();
   const compiled = compileFullPrompt(
