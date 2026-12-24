@@ -427,8 +427,11 @@ test("DevinCloudClient deduplicates concurrent first-turn createSession and nudg
   assert.equal(res1.toolCalls[0].name, "Read");
   assert.equal(streamedText1.join(""), "");
 
-  // Concurrent second request waited on createGate + busy lock instead of double-creating
-  assert.equal(createCalls, 2); // 1st created for conv-concurrent; 2nd didn't match lastAssistant so evicted & recreated AFTER 1st finished — never raced during create!
+  // Concurrent second request waited on createGate + busy lock and recycled
+  // the evicted slot instead of creating a second cloud session!
+  assert.equal(createCalls, 1);
+  assert.equal(res2.recycledSlot, true);
+  assert.equal(res2.sessionId, "sess_1");
   assert.equal(res2.text, "Second queued turn response");
   client.close();
 });
@@ -736,6 +739,207 @@ test("DevinCloudClient does not swallow -32001 RPC error behind early idle/refus
   assert.equal(freedCalled, 1);
   assert.equal(attempt, 2);
   assert.equal(res.text, "HEALED_OK");
+  client.close();
+});
+
+test("v0.7.0 fixed-slot recycling reuses evicted slots across models and persists standby slots", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-dc-recycle-"));
+  const storePath = path.join(tmpDir, "sessions.json");
+  try {
+    const client = new DevinCloudClient({
+      token: "dummy",
+      orgId: "org-recycle",
+      sessionStorePath: storePath,
+    });
+    let createCalls = 0;
+    const switched = [];
+    const freshFlags = [];
+    client.connect = async () => {};
+    client.createSession = async () => {
+      createCalls += 1;
+      return {
+        sessionId: `slot_${createCalls}`,
+        configOptions: [{ configId: "devin_version", options: [{ value: "devin-opus-5-6-fast" }, { value: "devin-gpt-6-3-astra" }] }],
+      };
+    };
+    client.setSessionModel = async () => {};
+    client.switchSessionModel = async (sid, model) => {
+      switched.push({ sid, value: model.value });
+    };
+    client.archiveSession = async () => {};
+    client.sleepSession = async () => {};
+    client._sendChunkedPrompt = async ({ isFreshSession, onText }) => {
+      freshFlags.push(isFreshSession);
+      onText?.("OK_SLOT");
+      return { text: "OK_SLOT", thought: "", stopReason: "end_turn", messageIds: new Set() };
+    };
+
+    // Conversation 1 creates slot_1 on Opus 5.6 Fast
+    const r1 = await client.chatBridged({
+      model: resolveCloudModel("claude-opus-5.6-fast"),
+      canonical: {
+        system: "Sys",
+        messages: [{ role: "user", text: "Conv 1", images: [] }],
+        tools: [{ name: "Read", description: "Read file", parameters: { type: "object", properties: {} } }],
+        toolChoice: { mode: "auto", name: null },
+        sessionHint: "conv-1",
+      },
+    });
+    assert.equal(createCalls, 1);
+    assert.equal(r1.sessionId, "slot_1");
+    assert.equal(freshFlags[0], true);
+
+    // Expire Conv 1 past TTL -> moves slot_1 into recycledSlots standby pool (slept)
+    const entry1 = [...client.sessions.values()][0];
+    entry1.lastUsedAt = Date.now() - 40 * 60 * 1000;
+    client._pruneSessions(true);
+    assert.equal(client.sessions.size, 0);
+    assert.equal(client.recycledSlots.length, 1);
+    assert.equal(client.recycledSlots[0].sessionId, "slot_1");
+    assert.equal(client.recycledSlots[0].slept, true);
+
+    // Persist across restart & verify standby slot is restored on new client!
+    client.recycledSlots[0].sleepingAt = Date.now() - 10_000; // already settled
+    client.close();
+
+    const client2 = new DevinCloudClient({
+      token: "dummy",
+      orgId: "org-recycle",
+      sessionStorePath: storePath,
+    });
+    assert.equal(client2.recycledSlots.length, 1);
+    assert.equal(client2.recycledSlots[0].sessionId, "slot_1");
+
+    client2.connect = async () => {};
+    client2.createSession = async () => {
+      createCalls += 1;
+      return { sessionId: `slot_${createCalls}`, configOptions: [] };
+    };
+    client2.switchSessionModel = async (sid, model) => {
+      switched.push({ sid, value: model.value });
+    };
+    client2._sendChunkedPrompt = async ({ isFreshSession, promptText, onText }) => {
+      freshFlags.push(isFreshSession);
+      assert.equal(promptText.includes("NEW CONVERSATION — START FRESH"), true);
+      onText?.("OK_RECYCLED");
+      return { text: "OK_RECYCLED", thought: "", stopReason: "end_turn", messageIds: new Set() };
+    };
+
+    // New conversation on a DIFFERENT model (gpt-6.3-astra) recycles slot_1 in-place!
+    const r2 = await client2.chatBridged({
+      model: resolveCloudModel("gpt-6.3-astra"),
+      canonical: {
+        system: "Sys 2",
+        messages: [{ role: "user", text: "Conv 2", images: [] }],
+        tools: [{ name: "Read", description: "Read file", parameters: { type: "object", properties: {} } }],
+        toolChoice: { mode: "auto", name: null },
+        sessionHint: "conv-2",
+      },
+    });
+    assert.equal(createCalls, 1); // ZERO new Devin sessions created!
+    assert.equal(r2.sessionId, "slot_1");
+    assert.equal(r2.recycledSlot, true);
+    assert.equal(r2.wokeFromSleep, true);
+    assert.equal(freshFlags[1], false); // Recycled slot uses 29.2K follow-up cap!
+    assert.deepEqual(switched, [{ sid: "slot_1", value: "devin-gpt-6-3-astra" }]);
+    client2.close({ archive: true });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v0.7.0 idle auto-sleep frees slots while preserving wakeable delta session & refreshes tool protocol", async () => {
+  const client = new DevinCloudClient({
+    token: "dummy",
+    orgId: "org-sleep-refresh",
+    sessionStorePath: null,
+  });
+  const sleptIds = [];
+  const sentPrompts = [];
+  client.connect = async () => {};
+  client.createSession = async () => ({
+    sessionId: "sess_long_1",
+    configOptions: [{ configId: "devin_version", options: [{ value: "devin-opus-5-6-fast" }] }],
+  });
+  client.setSessionModel = async () => {};
+  client.sleepSession = async (sid) => {
+    sleptIds.push(sid);
+    return {};
+  };
+  client.archiveSession = async () => {};
+  client._sendChunkedPrompt = async ({ promptText, onText, onPermissionCancelled }) => {
+    sentPrompts.push(promptText);
+    if (sentPrompts.length === 1) {
+      // Simulate cloud model accidentally trying to run a Devin VM tool on Turn 1
+      onPermissionCancelled?.("shell");
+    }
+    const reply = `Reply #${sentPrompts.length}`;
+    onText?.(reply);
+    return { text: reply, thought: "", stopReason: "end_turn", messageIds: new Set([`m${sentPrompts.length}`]) };
+  };
+
+  const tools = [{ name: "Read", description: "Read local file", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } }];
+  const spec = resolveCloudModel("claude-opus-5.6-fast");
+
+  // Turn 1 (triggers a permission cancel)
+  const r1 = await client.chatBridged({
+    model: spec,
+    canonical: { system: "Coding", messages: [{ role: "user", text: "Step 1", images: [] }], tools, toolChoice: { mode: "auto", name: null }, sessionHint: "long-1" },
+  });
+  assert.equal(r1.sessionId, "sess_long_1");
+
+  // Simulate 6 minutes idle (> default 5 min idleSleepMs, < 30 min TTL)
+  const entry = [...client.sessions.values()][0];
+  entry.lastUsedAt = Date.now() - 6 * 60 * 1000;
+  client._pruneSessions(true);
+  assert.deepEqual(sleptIds, ["sess_long_1"]);
+  assert.equal(client.sessions.size, 1); // Still mapped for wakeable delta!
+  assert.equal(entry.slept, true);
+  entry.sleepingAt = Date.now() - 10_000; // suspend already settled
+
+  // Turn 2: wakes from sleep AND refreshes tool protocol because Turn 1 had a permission cancel!
+  const r2 = await client.chatBridged({
+    model: spec,
+    canonical: {
+      system: "Coding",
+      messages: [
+        { role: "user", text: "Step 1", images: [] },
+        { role: "assistant", text: "Reply #1", toolCalls: [] },
+        { role: "user", text: "Step 2", images: [] },
+      ],
+      tools,
+      toolChoice: { mode: "auto", name: null },
+      sessionHint: "long-1",
+    },
+  });
+  assert.equal(r2.reusedSession, true);
+  assert.equal(r2.wokeFromSleep, true);
+  assert.equal(r2.protocolRefreshed, true);
+  assert.equal(entry.slept, false);
+  assert.equal(entry.turnsSinceProtocolRefresh, 0);
+  assert.equal(sentPrompts[1].includes("[Protocol Reminder — Active Local Functions]"), true);
+  assert.equal(sentPrompts[1].includes("- Read:"), true);
+
+  // Turn 3 (after simulating 20 delta turns): triggers periodic refresh too!
+  entry.turnsSinceProtocolRefresh = 20;
+  const r3 = await client.chatBridged({
+    model: spec,
+    canonical: {
+      system: "Coding",
+      messages: [
+        { role: "user", text: "Step 1", images: [] },
+        { role: "assistant", text: "Reply #1", toolCalls: [] },
+        { role: "user", text: "Step 2", images: [] },
+        { role: "assistant", text: "Reply #2", toolCalls: [] },
+        { role: "user", text: "Step 22", images: [] },
+      ],
+      tools,
+      toolChoice: { mode: "auto", name: null },
+      sessionHint: "long-1",
+    },
+  });
+  assert.equal(r3.protocolRefreshed, true);
+  assert.equal(sentPrompts[2].includes("[Protocol Reminder — Active Local Functions]"), true);
   client.close();
 });
 

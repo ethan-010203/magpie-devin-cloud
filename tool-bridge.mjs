@@ -1330,6 +1330,18 @@ export function compileFullPrompt(canonical, allowTools = toolsEnabled(), native
   };
 }
 
+function formatToolsCatalogCompactRefresh(tools) {
+  const lines = [];
+  for (const tool of tools || []) {
+    const desc = truncateProse(tool.description, 80);
+    const schema = safeJsonStringify(
+      compactSchema(tool.parameters ?? { type: "object", properties: {} }, 40),
+    );
+    lines.push(`- ${tool.name}${desc ? `: ${desc}` : ""} | params=${schema}`);
+  }
+  return lines.join("\n");
+}
+
 export function compileDeltaPrompt(
   canonical,
   deltaMessages,
@@ -1337,6 +1349,7 @@ export function compileDeltaPrompt(
   nativeMcp = false,
   toolDiff = null,
   toolTag = null,
+  { refreshProtocol = false } = {},
 ) {
   const tags = normalizeToolTagPair(toolTag);
   const activeTools =
@@ -1344,7 +1357,16 @@ export function compileDeltaPrompt(
   const useToolProtocol = !nativeMcp && activeTools.length > 0;
   const sections = [];
 
-  if (useToolProtocol && toolDiff) {
+  if (useToolProtocol && refreshProtocol) {
+    sections.push(
+      [
+        "[Protocol Reminder — Active Local Functions]",
+        "Remember: do NOT run cloud shell, editor, or workspace tools yourself; all function executions are performed by the API caller.",
+        `To call a function below, emit valid JSON inside ${tags.open}{"name":"...","arguments":{...}}${tags.close} and stop immediately.`,
+        formatToolsCatalogCompactRefresh(activeTools),
+      ].join("\n"),
+    );
+  } else if (useToolProtocol && toolDiff) {
     if (Array.isArray(toolDiff.addedOrUpdated) && toolDiff.addedOrUpdated.length > 0) {
       sections.push(
         `[Added or Updated Functions]\n${formatToolsCatalog(toolDiff.addedOrUpdated)}`,

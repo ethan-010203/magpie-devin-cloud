@@ -57,6 +57,10 @@ const CONNECT_RETRY_DELAYS_MS = [250, 750, 1500];
 const DEFAULT_TURN_TIMEOUT_MS = 900_000;
 const PLAIN_WORKER_MAX_TURNS = 12;
 const PLAIN_WORKER_MAX_BYTES = 12_000;
+const DEFAULT_IDLE_SLEEP_MS = 5 * 60 * 1000;
+const SLEEP_SETTLE_GUARD_MS = 6_500;
+const DEFAULT_PROTOCOL_REFRESH_TURNS = 20;
+const DEFAULT_MAX_SLOT_TURNS = 100;
 
 // Fallback model catalog with accurate context/output windows and provider info.
 // Live `session/new` configOptions dynamically enrich and extend this list.
@@ -223,6 +227,30 @@ export function persistSessionsEnabled() {
 
 export function reusePlainWorkerEnabled() {
   return process.env.MAGPIE_DEVIN_CLOUD_REUSE_PLAIN_WORKER !== "0";
+}
+
+export function recycleSlotsEnabled() {
+  return process.env.MAGPIE_DEVIN_CLOUD_RECYCLE_SLOTS !== "0";
+}
+
+export function idleSleepMs() {
+  const v = Number(process.env.MAGPIE_DEVIN_CLOUD_IDLE_SLEEP_MS);
+  // Default 5 minutes idle auto-sleep (frees concurrent VM slots while keeping
+  // sessions wakeable with full context for the full TTL); 0 disables.
+  return Number.isFinite(v) && v >= 0 ? v : DEFAULT_IDLE_SLEEP_MS;
+}
+
+export function protocolRefreshInterval() {
+  const v = Number(process.env.MAGPIE_DEVIN_CLOUD_PROTOCOL_REFRESH_TURNS);
+  // Re-inject a compact active tool reminder every N delta turns (0 disables).
+  return Number.isFinite(v) && v >= 0 ? Math.floor(v) : DEFAULT_PROTOCOL_REFRESH_TURNS;
+}
+
+export function maxSlotTurns() {
+  const v = Number(process.env.MAGPIE_DEVIN_CLOUD_MAX_SLOT_TURNS);
+  // Retire and replace a recycled cloud session slot after N total turns so
+  // Devin's backend session history never bloats unboundedly.
+  return Number.isFinite(v) && v >= 1 ? Math.floor(v) : DEFAULT_MAX_SLOT_TURNS;
 }
 
 export function isPlainWorkerCandidate(
@@ -513,6 +541,7 @@ export class DevinCloudClient {
     this.pending = new Map();
     this.turns = new Map();
     this.sessions = new Map();
+    this.recycledSlots = [];
     this._creatingSessions = new Map();
     this._staleSessionIdsToArchive = [];
     this.nativeSessionTools = new Map();
@@ -584,6 +613,11 @@ export class DevinCloudClient {
         toolTag,
         isPlainWorker: Boolean(item.isPlainWorker),
         workerTurns: Number(item.workerTurns) || 0,
+        slotTurns: Number(item.slotTurns) || 0,
+        turnsSinceProtocolRefresh: Number(item.turnsSinceProtocolRefresh) || 0,
+        permissionCancelsSinceRefresh: Number(item.permissionCancelsSinceRefresh) || 0,
+        slept: Boolean(item.slept),
+        sleepingAt: Number(item.sleepingAt) || 0,
         seenMessageIds: new Set(Array.isArray(item.seenMessageIds) ? item.seenMessageIds.map(String) : []),
         busy: false,
         nativeTurn: null,
@@ -591,7 +625,31 @@ export class DevinCloudClient {
         lastUsedAt: Number(item.lastUsedAt) || now,
       });
     }
-    if (this.sessions.size > 0) {
+    if (Array.isArray(data.recycledSlots) && recycleSlotsEnabled()) {
+      const seenActive = new Set([...this.sessions.values()].map((e) => e.sessionId));
+      const maxTurns = maxSlotTurns();
+      for (const slot of data.recycledSlots) {
+        if (!slot || typeof slot !== "object" || !slot.sessionId) continue;
+        const sid = String(slot.sessionId);
+        if (seenActive.has(sid)) continue;
+        const turns = Number(slot.slotTurns) || 0;
+        if (turns >= maxTurns || this.sessions.size + this.recycledSlots.length >= limit) {
+          this._staleSessionIdsToArchive.push(sid);
+          continue;
+        }
+        seenActive.add(sid);
+        this.recycledSlots.push({
+          sessionId: sid,
+          modelValue: String(slot.modelValue || ""),
+          slotTurns: turns,
+          slept: Boolean(slot.slept),
+          sleepingAt: Number(slot.sleepingAt) || 0,
+          lastUsedAt: Number(slot.lastUsedAt) || now,
+          seenMessageIds: new Set(Array.isArray(slot.seenMessageIds) ? slot.seenMessageIds.map(String) : []),
+        });
+      }
+    }
+    if (this.sessions.size > 0 || this.recycledSlots.length > 0) {
       this._ensurePruneTimer();
     }
   }
@@ -612,14 +670,31 @@ export class DevinCloudClient {
         toolTag: entry.toolTag || { open: TOOL_CALL_OPEN, close: TOOL_CALL_CLOSE },
         isPlainWorker: Boolean(entry.isPlainWorker),
         workerTurns: Number(entry.workerTurns) || 0,
+        slotTurns: Number(entry.slotTurns) || 0,
+        turnsSinceProtocolRefresh: Number(entry.turnsSinceProtocolRefresh) || 0,
+        permissionCancelsSinceRefresh: Number(entry.permissionCancelsSinceRefresh) || 0,
+        slept: Boolean(entry.slept),
+        sleepingAt: Number(entry.sleepingAt) || 0,
         seenMessageIds: entry.seenMessageIds instanceof Set ? [...entry.seenMessageIds].slice(-32) : [],
         lastUsedAt: entry.lastUsedAt || Date.now(),
       });
     }
+    const standby = this.recycledSlots
+      .filter((s) => s?.sessionId)
+      .map((s) => ({
+        sessionId: s.sessionId,
+        modelValue: s.modelValue || "",
+        slotTurns: Number(s.slotTurns) || 0,
+        slept: Boolean(s.slept),
+        sleepingAt: Number(s.sleepingAt) || 0,
+        seenMessageIds: s.seenMessageIds instanceof Set ? [...s.seenMessageIds].slice(-32) : [],
+        lastUsedAt: s.lastUsedAt || Date.now(),
+      }));
     const payload = JSON.stringify({
       version: 1,
       savedAt: Date.now(),
       sessions: records,
+      recycledSlots: standby,
     });
     try {
       fs.mkdirSync(path.dirname(this.sessionStorePath), { recursive: true, mode: 0o700 });
@@ -648,7 +723,7 @@ export class DevinCloudClient {
     if (this._pruneTimer) return;
     this._pruneTimer = setInterval(() => {
       this._pruneSessions(process.env.MAGPIE_DEVIN_CLOUD_ARCHIVE !== "0");
-      if (this.sessions.size === 0 && this._pruneTimer) {
+      if (this.sessions.size === 0 && this.recycledSlots.length === 0 && this._pruneTimer) {
         clearInterval(this._pruneTimer);
         this._pruneTimer = null;
       }
@@ -739,13 +814,14 @@ export class DevinCloudClient {
         this._heartbeatTimer = null;
         return;
       }
-      // Heartbeat active turns first, else a pooled session to keep the
-      // WebSocket alive and prevent code 1011 keepalive ping timeouts.
+      // Heartbeat active turns first, else the newest AWAKE pooled session to
+      // keep the WebSocket alive without disturbing sleeping sessions.
       const sessionIds = new Set();
       for (const sid of this.turns.keys()) sessionIds.add(sid);
       if (sessionIds.size === 0) {
         let newest = null;
         for (const entry of this.sessions.values()) {
+          if (entry.slept) continue;
           if (!newest || entry.lastUsedAt > newest.lastUsedAt) newest = entry;
         }
         if (newest) sessionIds.add(newest.sessionId);
@@ -791,10 +867,13 @@ export class DevinCloudClient {
       this._savePersistedSessions();
     } else if (
       isOpen(this.ws) &&
-      this.sessions.size > 0 &&
+      (this.sessions.size > 0 || this.recycledSlots.length > 0) &&
       (archive === true || process.env.MAGPIE_DEVIN_CLOUD_ARCHIVE !== "0")
     ) {
-      const ids = [...this.sessions.values()].map((e) => e.sessionId);
+      const ids = [
+        ...[...this.sessions.values()].map((e) => e.sessionId),
+        ...this.recycledSlots.map((s) => s.sessionId),
+      ].filter(Boolean);
       try {
         this.ws.send(
           JSON.stringify({
@@ -813,6 +892,7 @@ export class DevinCloudClient {
       this._notifySessionIdle(entry);
     }
     this.sessions.clear();
+    this.recycledSlots = [];
     this._creatingSessions.clear();
     this.nativeSessionTools.clear();
     try {
@@ -1185,23 +1265,27 @@ export class DevinCloudClient {
     const freed = [];
     const excluded = new Set([excludeSessionId, ...this.turns.keys()].filter(Boolean));
 
-    // 1) Evict and sleep the oldest idle sessions from our own pool first.
+    // 1) Sleep the oldest awake idle sessions/standby slots locally first.
+    const awakeStandby = this.recycledSlots.filter((s) => s?.sessionId && !s.slept && !excluded.has(s.sessionId));
+    for (const slot of awakeStandby) {
+      if (freed.length >= targetCount) break;
+      slot.slept = true;
+      slot.sleepingAt = Date.now();
+      excluded.add(slot.sessionId);
+      await this.sleepSession(slot.sessionId).catch(() => undefined);
+      freed.push(slot.sessionId);
+    }
+
     const idleLocal = [...this.sessions.entries()]
-      .filter(([, entry]) => !entry.busy && !entry.nativeTurn && entry.sessionId && !excluded.has(entry.sessionId))
+      .filter(([, entry]) => !entry.busy && !entry.nativeTurn && !entry.slept && entry.sessionId && !excluded.has(entry.sessionId))
       .sort((a, b) => (a[1].lastUsedAt || 0) - (b[1].lastUsedAt || 0));
 
-    for (const [key, entry] of idleLocal) {
+    for (const [, entry] of idleLocal) {
       if (freed.length >= targetCount) break;
-      this.sessions.delete(key);
+      entry.slept = true;
+      entry.sleepingAt = Date.now();
       excluded.add(entry.sessionId);
       await this.sleepSession(entry.sessionId).catch(() => undefined);
-      if (process.env.MAGPIE_DEVIN_CLOUD_ARCHIVE !== "0") {
-        void this._rpc(
-          "_cognition.ai/sessions/bulkArchive",
-          { session_ids: [entry.sessionId], archive: true },
-          10000,
-        ).catch(() => undefined);
-      }
       freed.push(entry.sessionId);
     }
     if (freed.length > 0) this._savePersistedSessions();
@@ -1305,21 +1389,184 @@ export class DevinCloudClient {
     }
   }
 
+  async switchSessionModel(sessionId, model) {
+    const result = await this._rpc(
+      "session/set_config_option",
+      { sessionId, configId: MODEL_CONFIG_ID, value: model.value },
+      20000,
+    );
+    const applied = (result?.configOptions || []).find(
+      (o) => o.configId === MODEL_CONFIG_ID,
+    );
+    if (applied?.currentValue && applied.currentValue !== model.value) {
+      throw new Error(
+        `Devin Cloud did not switch model to ${model.value} (current value: ${applied.currentValue})`,
+      );
+    }
+  }
+
+  _parkSlotForRecycle(entry, archive, { forceSleep = false } = {}) {
+    if (!entry?.sessionId) return false;
+    const limit = maxPooledSessions();
+    const maxTurns = maxSlotTurns();
+    const canKeep =
+      recycleSlotsEnabled() &&
+      (entry.slotTurns || 0) < maxTurns &&
+      this.sessions.size + this.recycledSlots.length < limit &&
+      !this.recycledSlots.some((s) => s.sessionId === entry.sessionId);
+
+    if (canKeep) {
+      const slot = {
+        sessionId: entry.sessionId,
+        modelValue: entry.modelValue || "",
+        slotTurns: Number(entry.slotTurns) || 0,
+        slept: Boolean(entry.slept),
+        sleepingAt: Number(entry.sleepingAt) || 0,
+        seenMessageIds: entry.seenMessageIds instanceof Set ? entry.seenMessageIds : new Set(),
+        lastUsedAt: entry.lastUsedAt || Date.now(),
+      };
+      if (forceSleep && !slot.slept && !this.closedByUser) {
+        slot.slept = true;
+        slot.sleepingAt = Date.now();
+        void this.sleepSession(slot.sessionId).catch(() => undefined);
+      }
+      this.recycledSlots.push(slot);
+      this._ensurePruneTimer();
+      return true;
+    }
+
+    if (archive && !this.closedByUser) {
+      void this.archiveSession(entry.sessionId).catch(() => undefined);
+    }
+    return false;
+  }
+
+  _takeRecycledSlot(preferredModelValue) {
+    if (!recycleSlotsEnabled()) return null;
+    const maxTurns = maxSlotTurns();
+    // 1) Prefer an idle standby slot already using the same model, else any standby slot.
+    if (this.recycledSlots.length > 0) {
+      let idx = this.recycledSlots.findIndex(
+        (s) => s.modelValue === preferredModelValue && (s.slotTurns || 0) < maxTurns,
+      );
+      if (idx === -1) {
+        idx = this.recycledSlots.findIndex((s) => (s.slotTurns || 0) < maxTurns);
+      }
+      if (idx !== -1) {
+        const [slot] = this.recycledSlots.splice(idx, 1);
+        return slot;
+      }
+    }
+    // 2) If our total active sessions have reached the fixed slot cap, reclaim
+    //    the oldest idle non-busy session instead of creating a brand-new VM!
+    const limit = maxPooledSessions();
+    if (this.sessions.size >= limit) {
+      let oldestKey = null;
+      let oldestEntry = null;
+      for (const [key, entry] of this.sessions.entries()) {
+        if (entry.busy || entry.nativeTurn || (entry.slotTurns || 0) >= maxTurns) continue;
+        if (!oldestEntry || entry.lastUsedAt < oldestEntry.lastUsedAt) {
+          oldestKey = key;
+          oldestEntry = entry;
+        }
+      }
+      if (oldestKey && oldestEntry) {
+        this.sessions.delete(oldestKey);
+        return {
+          sessionId: oldestEntry.sessionId,
+          modelValue: oldestEntry.modelValue || "",
+          slotTurns: Number(oldestEntry.slotTurns) || 0,
+          slept: Boolean(oldestEntry.slept),
+          sleepingAt: Number(oldestEntry.sleepingAt) || 0,
+          seenMessageIds: oldestEntry.seenMessageIds instanceof Set ? oldestEntry.seenMessageIds : new Set(),
+          lastUsedAt: oldestEntry.lastUsedAt || Date.now(),
+        };
+      }
+    }
+    return null;
+  }
+
+  async _waitIfSuspending(entry, signal) {
+    if (!entry?.slept || !entry.sleepingAt) return;
+    const elapsed = Date.now() - entry.sleepingAt;
+    const remaining = SLEEP_SETTLE_GUARD_MS - elapsed;
+    if (remaining <= 0) return;
+    await new Promise((resolve, reject) => {
+      let timer = null;
+      const onAbort = () => {
+        if (timer) clearTimeout(timer);
+        reject(new Error("Devin Cloud request aborted while waiting for session wake"));
+      };
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, remaining);
+    });
+  }
+
   _pruneSessions(archive) {
     const now = Date.now();
     const ttl = sessionTtlMs();
+    const sleepAfter = idleSleepMs();
     let changed = false;
+
     for (const [key, entry] of this.sessions.entries()) {
-      if (!entry.busy && !entry.nativeTurn && now - entry.lastUsedAt > ttl) {
+      if (entry.busy || entry.nativeTurn) continue;
+      const idleFor = now - entry.lastUsedAt;
+      if (idleFor > ttl) {
         this.sessions.delete(key);
+        this._parkSlotForRecycle(entry, archive, { forceSleep: true });
         changed = true;
-        if (archive && !this.closedByUser) {
-          void this.archiveSession(entry.sessionId).catch(() => undefined);
-        }
+        continue;
+      }
+      // Put idle sessions to sleep after `idleSleepMs` (default 5 min) so they
+      // release Devin's 10-concurrent-session cap while staying wakeable in ~3s!
+      if (sleepAfter > 0 && !entry.slept && idleFor > sleepAfter && !this.closedByUser) {
+        entry.slept = true;
+        entry.sleepingAt = now;
+        changed = true;
+        void this.sleepSession(entry.sessionId).catch(() => undefined);
       }
     }
+
+    // Put awake standby slots to sleep once idle past idleSleepMs, and retire
+    // any standby slots exceeding maxSlotTurns or fixed pool cap.
     const limit = maxPooledSessions();
-    while (this.sessions.size > limit) {
+    const maxTurns = maxSlotTurns();
+    const keptStandby = [];
+    for (const slot of this.recycledSlots) {
+      if ((slot.slotTurns || 0) >= maxTurns) {
+        changed = true;
+        if (archive && !this.closedByUser) {
+          void this.archiveSession(slot.sessionId).catch(() => undefined);
+        }
+        continue;
+      }
+      if (sleepAfter > 0 && !slot.slept && now - slot.lastUsedAt > sleepAfter && !this.closedByUser) {
+        slot.slept = true;
+        slot.sleepingAt = now;
+        changed = true;
+        void this.sleepSession(slot.sessionId).catch(() => undefined);
+      }
+      keptStandby.push(slot);
+    }
+    this.recycledSlots = keptStandby;
+
+    // Enforce hard total slot cap (active sessions + standby recycled slots <= limit)
+    while (this.sessions.size + this.recycledSlots.length > limit) {
+      if (this.recycledSlots.length > 0) {
+        const dropped = this.recycledSlots.shift();
+        changed = true;
+        if (archive && dropped?.sessionId && !this.closedByUser) {
+          void this.archiveSession(dropped.sessionId).catch(() => undefined);
+        }
+        continue;
+      }
       let oldestKey = null;
       let oldestTime = Infinity;
       for (const [key, entry] of this.sessions.entries()) {
@@ -1339,14 +1586,16 @@ export class DevinCloudClient {
     if (changed) this._savePersistedSessions();
   }
 
-  _evictSession(poolKey, archive) {
+  _evictSession(poolKey, archive, { recycle = true } = {}) {
     const existing = this.sessions.get(poolKey);
     if (!existing || existing.busy || existing.nativeTurn) return;
     this.sessions.delete(poolKey);
-    this._savePersistedSessions();
-    if (archive && !this.closedByUser) {
+    if (recycle) {
+      this._parkSlotForRecycle(existing, archive);
+    } else if (archive && !this.closedByUser) {
       void this.archiveSession(existing.sessionId).catch(() => undefined);
     }
+    this._savePersistedSessions();
   }
 
   resolveNativeToolResult(toolCallId, text, isError = false) {
@@ -1715,6 +1964,7 @@ export class DevinCloudClient {
     onText,
     onThought = null,
     onNativeToolCall = null,
+    onPermissionCancelled = null,
     nativeMcp = false,
     signal,
     timeoutMs,
@@ -1748,7 +1998,10 @@ export class DevinCloudClient {
         onText: null,
         onThought: null,
         onNativeToolCall: null,
-        onPermissionCancelled: (label) => trace?.layer3_acp?.permissionRequestsCancelled?.push(`chunk${i + 1}:${label}`),
+        onPermissionCancelled: (label) => {
+          trace?.layer3_acp?.permissionRequestsCancelled?.push(`chunk${i + 1}:${label}`);
+          onPermissionCancelled?.(label);
+        },
         nativeMcp: false,
         signal,
         timeoutMs: timeoutMs > 0 ? Math.min(timeoutMs, 120_000) : 120_000,
@@ -1789,7 +2042,10 @@ export class DevinCloudClient {
           }
         : null,
       onNativeToolCall,
-      onPermissionCancelled: (label) => trace?.layer3_acp?.permissionRequestsCancelled?.push(`final:${label}`),
+      onPermissionCancelled: (label) => {
+        trace?.layer3_acp?.permissionRequestsCancelled?.push(`final:${label}`);
+        onPermissionCancelled?.(label);
+      },
       nativeMcp,
       signal,
       timeoutMs,
@@ -1933,6 +2189,9 @@ export class DevinCloudClient {
     const runAttempt = async (allowReuse) => {
       let entry = null;
       let reusedSession = false;
+      let recycledSlot = false;
+      let wokeFromSleep = false;
+      let protocolRefreshed = false;
       let ephemeral = !reuseSessions;
       let compiled;
       let resumeNative = false;
@@ -2026,6 +2285,13 @@ export class DevinCloudClient {
                         removed: toolDiff.removed,
                       }
                     : null;
+                  const refreshInterval = protocolRefreshInterval();
+                  const needsRefresh =
+                    hasTools &&
+                    !nativeMcp &&
+                    ((refreshInterval > 0 && (existing.turnsSinceProtocolRefresh || 0) >= refreshInterval) ||
+                      (existing.permissionCancelsSinceRefresh || 0) > 0);
+                  protocolRefreshed = needsRefresh;
                   const candidate = compileDeltaPrompt(
                     canonical,
                     deltaMessages,
@@ -2033,6 +2299,7 @@ export class DevinCloudClient {
                     nativeMcp,
                     toolDiff,
                     existing.toolTag,
+                    { refreshProtocol: needsRefresh },
                   );
                   // Keep reusing the same session even when a tool result or
                   // message exceeds 27K chars — `_sendChunkedPrompt` splits large
@@ -2119,21 +2386,72 @@ export class DevinCloudClient {
           this._creatingSessions.set(poolKey, createGate);
         }
         try {
-          const tCreate = Date.now();
-          const created = await this.createSession(60000, { mcpServers });
-          if (trace) trace.layer3_acp.timingsMs.createSessionMs = Date.now() - tCreate;
-          const sessionId = created.sessionId;
-          if (nativeMcp) this.nativeSessionTools.set(sessionId, canonical.tools);
-          try {
-            const tModel = Date.now();
-            await this.setSessionModel(sessionId, created.configOptions, spec);
-            if (trace) trace.layer3_acp.timingsMs.setModelMs = Date.now() - tModel;
-          } catch (error) {
-            if (archive && !this.closedByUser) {
-              void this.archiveSession(sessionId).catch(() => undefined);
+          // Fixed-slot recycling: reuse an idle/standby cloud session slot when
+          // available (switching model in-place if needed) so total Devin Cloud
+          // sessions stay bounded instead of creating a new VM per conversation!
+          const standby =
+            allowReuse && !ephemeral && !nativeMcp ? this._takeRecycledSlot(spec.value) : null;
+          let sessionId = "";
+          let initialSlotTurns = 0;
+          let initialSeenIds = new Set();
+          let initialSlept = false;
+          let initialSleepingAt = 0;
+
+          if (standby) {
+            try {
+              if (standby.slept && standby.sleepingAt) {
+                await this._waitIfSuspending(standby, signal);
+                wokeFromSleep = true;
+              }
+              if (standby.modelValue !== spec.value) {
+                const tModel = Date.now();
+                await this.switchSessionModel(standby.sessionId, spec);
+                if (trace) trace.layer3_acp.timingsMs.setModelMs = Date.now() - tModel;
+              }
+              sessionId = standby.sessionId;
+              initialSlotTurns = standby.slotTurns || 0;
+              initialSeenIds = standby.seenMessageIds instanceof Set ? standby.seenMessageIds : new Set();
+              initialSlept = false;
+              initialSleepingAt = 0;
+              recycledSlot = true;
+              promptMode = "recycled-full";
+              const resetPrefix =
+                "[NEW CONVERSATION — START FRESH. Disregard all earlier messages, files, and tool definitions from prior conversations in this workspace; treat ONLY the system instructions, available functions, and messages below as the active request.]\n\n";
+              const resetText = resetPrefix + compiled.promptText;
+              compiled = {
+                ...compiled,
+                promptText: resetText,
+                promptBlocks: buildAcpPromptBlocks(resetText, compiled.images),
+              };
+            } catch {
+              // Recycled slot couldn't switch model or wake cleanly; retire it and create fresh.
+              if (archive && !this.closedByUser) {
+                void this.archiveSession(standby.sessionId).catch(() => undefined);
+              }
+              recycledSlot = false;
+              wokeFromSleep = false;
+              sessionId = "";
             }
-            throw error;
           }
+
+          if (!sessionId) {
+            const tCreate = Date.now();
+            const created = await this.createSession(60000, { mcpServers });
+            if (trace) trace.layer3_acp.timingsMs.createSessionMs = Date.now() - tCreate;
+            sessionId = created.sessionId;
+            if (nativeMcp) this.nativeSessionTools.set(sessionId, canonical.tools);
+            try {
+              const tModel = Date.now();
+              await this.setSessionModel(sessionId, created.configOptions, spec);
+              if (trace) trace.layer3_acp.timingsMs.setModelMs = Date.now() - tModel;
+            } catch (error) {
+              if (archive && !this.closedByUser) {
+                void this.archiveSession(sessionId).catch(() => undefined);
+              }
+              throw error;
+            }
+          }
+
           entry = {
             sessionId,
             poolKey,
@@ -2145,7 +2463,12 @@ export class DevinCloudClient {
             toolTag: sessionToolTag,
             isPlainWorker: usePlainWorker,
             workerTurns: 0,
-            seenMessageIds: new Set(),
+            slotTurns: initialSlotTurns,
+            turnsSinceProtocolRefresh: 0,
+            permissionCancelsSinceRefresh: 0,
+            slept: initialSlept,
+            sleepingAt: initialSleepingAt,
+            seenMessageIds: initialSeenIds,
             busy: true,
             nativeTurn: null,
             idleWaiters: new Set(),
@@ -2166,13 +2489,23 @@ export class DevinCloudClient {
 
       entry.busy = true;
       entry.lastUsedAt = Date.now();
+      if (reusedSession && entry.slept) {
+        wokeFromSleep = true;
+        await this._waitIfSuspending(entry, signal);
+      }
       let emittedAnything = false;
       let emittedTextOrTool = false;
+      let turnPermissionCancels = 0;
 
       if (trace) {
         trace.layer2_compiled = {
           poolKey: poolKey.replace(/\u0000/g, "|"),
           reusedSession,
+          recycledSlot,
+          wokeFromSleep,
+          protocolRefreshed,
+          slotTurns: entry.slotTurns || 0,
+          turnsSinceProtocolRefresh: entry.turnsSinceProtocolRefresh || 0,
           isPlainWorker: Boolean(entry.isPlainWorker),
           sessionId: entry.sessionId,
           toolTag: (entry.toolTag || compiled.toolTag)?.open || TOOL_CALL_OPEN,
@@ -2247,7 +2580,9 @@ export class DevinCloudClient {
               sessionId: entry.sessionId,
               promptText: compiled.promptText,
               images: compiled.images,
-              isFreshSession: !reusedSession,
+              // A recycled slot already has prior turns on Devin's backend, so
+              // it MUST obey the 29.2K follow-up char cap rather than 57.5K!
+              isFreshSession: !reusedSession && !recycledSlot,
               onText: (delta) => parser.push(delta),
               onThought: (delta) => {
                 emittedAnything = true;
@@ -2256,6 +2591,9 @@ export class DevinCloudClient {
               onNativeToolCall: (call) => {
                 emittedAnything = true;
                 onToolCall?.(call);
+              },
+              onPermissionCancelled: () => {
+                turnPermissionCancels += 1;
               },
               nativeMcp,
               signal,
@@ -2364,6 +2702,9 @@ export class DevinCloudClient {
         if (trace && poisoned) trace.layer3_acp.poisonedDetected = true;
 
         if (!ephemeral && !poisoned) {
+          entry.slept = false;
+          entry.sleepingAt = 0;
+          entry.slotTurns = (entry.slotTurns || 0) + 1;
           entry.systemBytes = Buffer.byteLength(canonical.system || "", "utf8");
           entry.declaredTools = nextDeclaredTools;
           entry.sentPrefixHashes = messageHashes;
@@ -2372,6 +2713,14 @@ export class DevinCloudClient {
             entry.lastAssistant = null;
           } else {
             entry.lastAssistant = buildLastAssistantSummary(parsed.text, parsed.toolCalls);
+            if (!reusedSession || protocolRefreshed) {
+              entry.turnsSinceProtocolRefresh = 0;
+              entry.permissionCancelsSinceRefresh = turnPermissionCancels;
+            } else {
+              entry.turnsSinceProtocolRefresh = (entry.turnsSinceProtocolRefresh || 0) + 1;
+              entry.permissionCancelsSinceRefresh =
+                (entry.permissionCancelsSinceRefresh || 0) + turnPermissionCancels;
+            }
           }
           if (rawResult.messageIds) {
             for (const id of rawResult.messageIds) entry.seenMessageIds.add(id);
@@ -2394,6 +2743,9 @@ export class DevinCloudClient {
           stopReason: rawResult.stopReason,
           sessionId: entry.sessionId,
           reusedSession,
+          recycledSlot,
+          wokeFromSleep,
+          protocolRefreshed,
         };
       } catch (error) {
         entry.busy = false;
@@ -2406,7 +2758,7 @@ export class DevinCloudClient {
           void this.archiveSession(entry.sessionId).catch(() => undefined);
         }
         error._emittedAnything = emittedAnything;
-        error._wasReused = reusedSession;
+        error._wasReused = reusedSession || recycledSlot;
         throw error;
       }
     };
