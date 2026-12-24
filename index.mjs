@@ -1,21 +1,38 @@
 // Magpie provider plugin: Devin Cloud models.
 //
-// It signs in to Devin with browser OAuth (PKCE) and serves the cloud models
-// through the Devin Cloud ACP WebSocket. It can also reuse a Devin sign-in
-// already stored by Magpie's community Devin plugin. It is a text-only
-// adapter: native tool calls are intentionally not exposed.
+// Signs in to Devin with browser OAuth (PKCE) — or reuses a Devin sign-in
+// already stored by Magpie's community Devin plugin — and serves Devin Cloud
+// models through the Devin Cloud ACP WebSocket with:
+//   - accurate model context/output limits & native Anthropic route for Claude
+//   - dynamic model catalog discovery from Devin Cloud configOptions
+//   - native multimodal image input via ACP prompt image blocks
+//   - per-conversation cloud session reuse, incremental tool diffs, and
+//     proactive rollover when follow-ups exceed Devin's 30K-char cap
+//   - WebSocket session heartbeats & SSE keepalive pings
+//   - structured local tool-call bridging & realistic token usage estimation
 
 import {
   CLOUD_MODELS,
   DevinCloudClient,
-  promptFromAiSdk,
+  classifyErrorStatus,
+  getKnownCloudModels,
   readDevinPluginAuth,
   resolveCloudModel,
 } from "./cloud-client.mjs";
-import { browserSignIn, v2Credential } from "./devin-oauth.mjs";
+import { browserSignIn, fetchDevinUsage, v2Credential } from "./devin-oauth.mjs";
+import {
+  estimateCanonicalInputTokens,
+  estimateOutputTokens,
+  extractSessionHint,
+  normalizeAiSdkRequest,
+  normalizeAnthropicRequest,
+  normalizeOpenAIRequest,
+  toolsEnabled,
+} from "./tool-bridge.mjs";
 
 const PROVIDER_ID = "devin-cloud";
 const LEGACY_INTEGRATION_ID = "devin";
+const SSE_KEEPALIVE_MS = 10_000;
 
 let pluginContext = null;
 let activeClient = null;
@@ -71,14 +88,18 @@ async function resolveCredential(ctx = pluginContext) {
   if (!orgId) orgId = metadata.orgId || fileMeta.orgId || "";
 
   if (!key) {
-    throw new Error(
+    const err = new Error(
       "Devin Cloud: sign in with `magpie plugin login devin-cloud` (browser OAuth), or set MAGPIE_DEVIN_CLOUD_TOKEN and MAGPIE_DEVIN_CLOUD_ORG_ID.",
     );
+    err.httpStatus = 401;
+    throw err;
   }
   if (!orgId) {
-    throw new Error(
+    const err = new Error(
       "Devin Cloud: no Devin organization id was found in the stored Devin sign-in. Set MAGPIE_DEVIN_CLOUD_ORG_ID.",
     );
+    err.httpStatus = 401;
+    throw err;
   }
   return { key, orgId, metadata };
 }
@@ -108,40 +129,78 @@ function getClient(credential) {
 
 function timeoutMs() {
   const configured = Number(process.env.MAGPIE_DEVIN_CLOUD_TIMEOUT_MS);
-  return Number.isFinite(configured) && configured > 0 ? configured : 180000;
+  // Default 15 minutes inactivity watchdog (matching Claude Code / Claude Desktop
+  // X-Stainless-Timeout: 900); set 0 to disable inactivity timeout completely.
+  return Number.isFinite(configured) && configured >= 0 ? configured : 900_000;
 }
 
 function archiveEnabled() {
   return process.env.MAGPIE_DEVIN_CLOUD_ARCHIVE !== "0";
 }
 
-function emptyUsage() {
+function estimateUsageEnabled() {
+  return process.env.MAGPIE_DEVIN_CLOUD_ESTIMATE_USAGE !== "0";
+}
+
+function aiSdkUsage(inputTokens = 0, outputTokens = 0) {
+  if (!estimateUsageEnabled()) {
+    return {
+      inputTokens: {
+        total: undefined,
+        noCache: undefined,
+        cacheRead: undefined,
+        cacheWrite: undefined,
+      },
+      outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+    };
+  }
   return {
     inputTokens: {
-      total: undefined,
-      noCache: undefined,
-      cacheRead: undefined,
-      cacheWrite: undefined,
+      total: inputTokens,
+      noCache: inputTokens,
+      cacheRead: 0,
+      cacheWrite: 0,
     },
-    outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+    outputTokens: { total: outputTokens, text: outputTokens, reasoning: 0 },
   };
 }
 
-function unifiedFinish(stopReason) {
+function unifiedFinish(stopReason, hasToolCalls = false) {
+  if (hasToolCalls) return "tool-calls";
   if (stopReason === "max_tokens") return "length";
   if (stopReason === "cancelled" || stopReason === "canceled") return "other";
   return "stop";
 }
 
-function modelInfos() {
-  return CLOUD_MODELS.map((model) => ({
+function openAiFinish(stopReason, hasToolCalls = false) {
+  if (hasToolCalls) return "tool_calls";
+  if (stopReason === "max_tokens") return "length";
+  if (stopReason === "cancelled" || stopReason === "canceled") return "stop";
+  return "stop";
+}
+
+function anthropicFinish(stopReason, hasToolCalls = false) {
+  if (hasToolCalls) return "tool_use";
+  if (stopReason === "max_tokens") return "max_tokens";
+  return "end_turn";
+}
+
+function modelInfos(models = getKnownCloudModels()) {
+  const allowTools = toolsEnabled();
+  return models.map((model) => ({
     id: model.id,
     modelID: model.id,
     providerID: PROVIDER_ID,
     name: model.name,
+    limit: {
+      context: model.context || 200_000,
+      output: model.output || 65_536,
+    },
     capabilities: {
-      tools: false,
-      input: ["text"],
+      tools: allowTools,
+      reasoning: Boolean(model.reasoning),
+      attachment: Boolean(model.image),
+      input: model.image ? ["text", "image"] : ["text"],
       output: ["text"],
       temperature: true,
     },
@@ -156,7 +215,6 @@ function modelInfos() {
     ],
     status: "active",
     enabled: true,
-    limit: { context: 200000, output: 32000 },
   }));
 }
 
@@ -172,21 +230,39 @@ function createCloudLanguageModel(modelID) {
     async doGenerate(options) {
       const credential = await resolveCredential();
       const client = getClient(credential);
-      const promptText = promptFromAiSdk(options);
-      const result = await client.chat({
+      const canonical = normalizeAiSdkRequest(options);
+      const estInput = estimateCanonicalInputTokens(canonical);
+      const result = await client.chatBridged({
         model: spec,
-        promptText,
+        canonical,
         signal: options.abortSignal,
         timeoutMs: timeoutMs(),
         archive: archiveEnabled(),
       });
+      const content = [];
+      if (result.thought) {
+        content.push({ type: "reasoning", text: result.thought });
+      }
+      if (result.text) {
+        content.push({ type: "text", text: result.text });
+      }
+      for (const tc of result.toolCalls) {
+        content.push({
+          type: "tool-call",
+          toolCallId: tc.id,
+          toolName: tc.name,
+          input: tc.argumentsJson,
+        });
+      }
+      const hasToolCalls = result.toolCalls.length > 0;
+      const estOutput = estimateOutputTokens(result);
       return {
-        content: result.text ? [{ type: "text", text: result.text }] : [],
+        content,
         finishReason: {
-          unified: unifiedFinish(result.stopReason),
-          raw: result.stopReason,
+          unified: unifiedFinish(result.stopReason, hasToolCalls),
+          raw: hasToolCalls ? "tool_calls" : result.stopReason,
         },
-        usage: emptyUsage(),
+        usage: aiSdkUsage(estInput, estOutput),
         warnings: [],
       };
     },
@@ -202,36 +278,84 @@ function createCloudLanguageModel(modelID) {
       const stream = new ReadableStream({
         start: async (ctl) => {
           ctl.enqueue({ type: "stream-start", warnings: [] });
-          let textStarted = false;
-          const ensureText = () => {
-            if (textStarted) return;
-            textStarted = true;
+          let textOpen = false;
+          let reasoningOpen = false;
+          const openReasoning = () => {
+            if (reasoningOpen) return;
+            reasoningOpen = true;
+            ctl.enqueue({ type: "reasoning-start", id: "r1" });
+          };
+          const closeReasoning = () => {
+            if (!reasoningOpen) return;
+            reasoningOpen = false;
+            ctl.enqueue({ type: "reasoning-end", id: "r1" });
+          };
+          const openText = () => {
+            closeReasoning();
+            if (textOpen) return;
+            textOpen = true;
             ctl.enqueue({ type: "text-start", id: "t1" });
+          };
+          const closeText = () => {
+            if (!textOpen) return;
+            textOpen = false;
+            ctl.enqueue({ type: "text-end", id: "t1" });
           };
 
           try {
             const credential = await resolveCredential();
             const client = getClient(credential);
-            const promptText = promptFromAiSdk(options);
-            const result = await client.chat({
+            const canonical = normalizeAiSdkRequest(options);
+            const estInput = estimateCanonicalInputTokens(canonical);
+            const result = await client.chatBridged({
               model: spec,
-              promptText,
+              canonical,
               signal: controller.signal,
               timeoutMs: timeoutMs(),
               archive: archiveEnabled(),
+              onThought: (delta) => {
+                if (!delta) return;
+                openReasoning();
+                ctl.enqueue({ type: "reasoning-delta", id: "r1", delta });
+              },
               onText: (delta) => {
-                ensureText();
+                if (!delta) return;
+                openText();
                 ctl.enqueue({ type: "text-delta", id: "t1", delta });
               },
+              onToolCall: (call) => {
+                closeReasoning();
+                closeText();
+                ctl.enqueue({
+                  type: "tool-input-start",
+                  id: call.id,
+                  toolName: call.name,
+                });
+                ctl.enqueue({
+                  type: "tool-input-delta",
+                  id: call.id,
+                  delta: call.argumentsJson,
+                });
+                ctl.enqueue({ type: "tool-input-end", id: call.id });
+                ctl.enqueue({
+                  type: "tool-call",
+                  toolCallId: call.id,
+                  toolName: call.name,
+                  input: call.argumentsJson,
+                });
+              },
             });
-            if (textStarted) ctl.enqueue({ type: "text-end", id: "t1" });
+            closeReasoning();
+            closeText();
+            const hasToolCalls = result.toolCalls.length > 0;
+            const estOutput = estimateOutputTokens(result);
             ctl.enqueue({
               type: "finish",
               finishReason: {
-                unified: unifiedFinish(result.stopReason),
-                raw: result.stopReason,
+                unified: unifiedFinish(result.stopReason, hasToolCalls),
+                raw: hasToolCalls ? "tool_calls" : result.stopReason,
               },
-              usage: emptyUsage(),
+              usage: aiSdkUsage(estInput, estOutput),
             });
             ctl.close();
           } catch (error) {
@@ -275,13 +399,13 @@ async function refreshConnection(ctx) {
   }
 }
 
-// ---- classic OpenCode provider hook ----------------------------------------
-// Magpie's plugin host loads this plugin through `server()`. The v2 `setup(ctx)`
-// above publishes the provider to Magpie's newer provider list and SDK hook;
-// the hooks below keep the same provider usable through the OpenCode-compatible
-// path (and make the plugin visible in `magpie plugin list`).
+// ---- classic OpenCode / Magpie provider hook -------------------------------
 
 function classicModelInfo(model) {
+  const allowTools = toolsEnabled();
+  const isAnthropicModel = model.provider === "anthropic";
+  const npm = isAnthropicModel ? "@ai-sdk/anthropic" : "@ai-sdk/openai-compatible";
+  const allowImage = Boolean(model.image);
   return {
     id: model.id,
     name: model.name,
@@ -289,7 +413,7 @@ function classicModelInfo(model) {
     api: {
       id: model.id,
       url: "https://app.devin.ai/api/v1",
-      npm: "@ai-sdk/openai-compatible",
+      npm,
     },
     status: "active",
     headers: {},
@@ -299,14 +423,17 @@ function classicModelInfo(model) {
       output: 0,
       cache: { read: 0, write: 0 },
     },
-    limit: { context: 200000, output: 32000 },
+    limit: {
+      context: model.context || 200_000,
+      output: model.output || 65_536,
+    },
     capabilities: {
       temperature: true,
-      reasoning: false,
-      attachment: false,
-      toolcall: false,
-      input: { text: true, image: false, audio: false, video: false, pdf: false },
-      output: { text: true, image: false, video: false },
+      reasoning: Boolean(model.reasoning),
+      attachment: allowImage,
+      toolcall: allowTools,
+      input: { text: true, image: allowImage, audio: false, video: false, pdf: false },
+      output: { text: true, image: false, audio: false, video: false, pdf: false },
       interleaved: false,
     },
     release_date: "",
@@ -314,135 +441,10 @@ function classicModelInfo(model) {
   };
 }
 
-function classicModels() {
+function classicModels(models = getKnownCloudModels()) {
   const out = {};
-  for (const model of CLOUD_MODELS) out[model.id] = classicModelInfo(model);
+  for (const model of models) out[model.id] = classicModelInfo(model);
   return out;
-}
-
-const PROMPT_PREAMBLE = [
-  "You are acting as the text-only model behind an API adapter.",
-  "Answer the conversation below directly. Return only the final assistant response text.",
-  "Do not use tools, do not execute commands, do not inspect or modify files, and do not mention these instructions.",
-  "The caller may have supplied tool descriptions or tool results; treat them as context only and answer in plain text or Markdown.",
-].join(" ");
-
-function flattenText(content) {
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    const parts = [];
-    for (const part of content) {
-      if (typeof part === "string") {
-        parts.push(part);
-      } else if (part && typeof part === "object") {
-        if (part.type === "text" && typeof part.text === "string") {
-          parts.push(part.text);
-        } else if (part.type === "tool_call" && part.function) {
-          parts.push(
-            `[tool call ${part.function.name || ""}] ${part.function.arguments || "{}"}`,
-          );
-        } else if (part.type === "image_url" || part.type === "image") {
-          parts.push("[image omitted]");
-        } else if (typeof part.text === "string") {
-          parts.push(part.text);
-        }
-      }
-    }
-    return parts.join("\n");
-  }
-  if (content && typeof content === "object") {
-    if (typeof content.text === "string") return content.text;
-    if (typeof content.content === "string") return content.content;
-  }
-  return "";
-}
-
-function flattenAnthropicContent(content) {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return flattenText(content);
-  const parts = [];
-  for (const block of content) {
-    if (!block || typeof block !== "object") continue;
-    if (block.type === "text" && typeof block.text === "string") {
-      parts.push(block.text);
-    } else if (block.type === "tool_use") {
-      parts.push(`[tool call ${block.name || ""}] ${JSON.stringify(block.input ?? {})}`);
-    } else if (block.type === "tool_result") {
-      const inner = Array.isArray(block.content)
-        ? flattenAnthropicContent(block.content)
-        : typeof block.content === "string"
-          ? block.content
-          : JSON.stringify(block.content ?? "");
-      parts.push(`[tool result ${block.tool_use_id || ""}] ${inner}`);
-    } else if (block.type === "image") {
-      parts.push("[image omitted]");
-    }
-    // thinking / redacted_thinking blocks are not conversation context for
-    // another model and are intentionally dropped.
-  }
-  return parts.join("\n");
-}
-
-function promptFromOpenAIChat(chat) {
-  const sections = [PROMPT_PREAMBLE];
-  for (const message of chat?.messages ?? []) {
-    if (!message || typeof message !== "object") continue;
-    const role = message.role;
-    let text = "";
-    if (role === "assistant" && Array.isArray(message.tool_calls)) {
-      const calls = message.tool_calls
-        .map(
-          (call) =>
-            `[tool call ${call?.function?.name || ""}] ${call?.function?.arguments || "{}"}`,
-        )
-        .join("\n");
-      text = [flattenText(message.content), calls].filter(Boolean).join("\n");
-    } else {
-      text = flattenText(message.content);
-    }
-    if (!text.trim()) continue;
-    const label =
-      role === "system"
-        ? "System"
-        : role === "assistant"
-          ? "Assistant"
-          : role === "tool" || role === "function"
-            ? `Tool Result${message.name ? ` (${message.name})` : ""}`
-            : "User";
-    sections.push(`[${label}]\n${text}`);
-  }
-  sections.push(
-    "[Assistant response]\nWrite only the assistant response to the latest message above.",
-  );
-  return sections.join("\n\n");
-}
-
-function promptFromAnthropicChat(chat) {
-  const sections = [PROMPT_PREAMBLE];
-  const system = flattenAnthropicContent(chat?.system);
-  if (system.trim()) sections.push(`[System]\n${system}`);
-  for (const message of chat?.messages ?? []) {
-    if (!message || typeof message !== "object") continue;
-    const text = flattenAnthropicContent(message.content);
-    if (!text.trim()) continue;
-    const label = message.role === "assistant" ? "Assistant" : "User";
-    sections.push(`[${label}]\n${text}`);
-  }
-  sections.push(
-    "[Assistant response]\nWrite only the assistant response to the latest message above.",
-  );
-  return sections.join("\n\n");
-}
-
-function openAiFinish(stopReason) {
-  if (stopReason === "max_tokens") return "length";
-  if (stopReason === "cancelled" || stopReason === "canceled") return "stop";
-  return "stop";
-}
-
-function anthropicFinish(stopReason) {
-  if (stopReason === "max_tokens") return "max_tokens";
-  return "end_turn";
 }
 
 function jsonResponse(body, status = 200) {
@@ -452,8 +454,25 @@ function jsonResponse(body, status = 200) {
   });
 }
 
-function errorResponse(status, message) {
-  return jsonResponse({ error: { message, type: "devin_cloud_error" } }, status);
+function anthropicErrorType(status) {
+  if (status === 400) return "invalid_request_error";
+  if (status === 401) return "authentication_error";
+  if (status === 429) return "rate_limit_error";
+  if (status === 503 || status === 504) return "overloaded_error";
+  return "api_error";
+}
+
+function errorResponse(status, message, isAnthropic = false) {
+  if (isAnthropic) {
+    return jsonResponse(
+      {
+        type: "error",
+        error: { type: anthropicErrorType(status), message },
+      },
+      status,
+    );
+  }
+  return jsonResponse({ error: { message, type: "devin_cloud_error", code: status } }, status);
 }
 
 async function classicFetch(input, init = {}) {
@@ -468,7 +487,7 @@ async function classicFetch(input, init = {}) {
   const isAnthropic = /\/messages$/.test(pathname);
   const isOpenAI = /\/chat\/completions$/.test(pathname);
   if (!isAnthropic && !isOpenAI) {
-    return errorResponse(404, "only chat completions and messages are served");
+    return errorResponse(404, "only chat completions and messages are served", /\/messages\//.test(pathname));
   }
 
   let chat;
@@ -489,22 +508,14 @@ async function classicFetch(input, init = {}) {
             : "";
     chat = JSON.parse(text || "{}");
   } catch {
-    return errorResponse(400, "request body is not valid JSON");
+    return errorResponse(400, "request body is not valid JSON", isAnthropic);
   }
 
   let model;
   try {
     model = resolveCloudModel(chat?.model);
   } catch (error) {
-    return isAnthropic
-      ? jsonResponse(
-          {
-            type: "error",
-            error: { type: "invalid_request_error", message: error.message },
-          },
-          400,
-        )
-      : errorResponse(400, error.message);
+    return errorResponse(400, error.message, isAnthropic);
   }
 
   let credential;
@@ -513,18 +524,17 @@ async function classicFetch(input, init = {}) {
     credential = await resolveCredential();
     client = getClient(credential);
   } catch (error) {
-    return isAnthropic
-      ? jsonResponse(
-          {
-            type: "error",
-            error: { type: "authentication_error", message: error.message },
-          },
-          401,
-        )
-      : errorResponse(401, error.message);
+    return errorResponse(401, error.message, isAnthropic);
   }
 
-  const promptText = isAnthropic ? promptFromAnthropicChat(chat) : promptFromOpenAIChat(chat);
+  const sessionHint = extractSessionHint(
+    init.headers,
+    input instanceof Request ? input.headers : undefined,
+  );
+  const canonical = isAnthropic
+    ? normalizeAnthropicRequest(chat, sessionHint)
+    : normalizeOpenAIRequest(chat, sessionHint);
+  const estInputTokens = estimateUsageEnabled() ? estimateCanonicalInputTokens(canonical) : 0;
   const stream = chat?.stream === true;
   const signal =
     init.signal instanceof AbortSignal
@@ -540,24 +550,54 @@ async function classicFetch(input, init = {}) {
 
   if (!stream) {
     try {
-      const result = await client.chat({
+      const result = await client.chatBridged({
         model,
-        promptText,
+        canonical,
         signal,
         timeoutMs: timeoutMs(),
         archive: archiveEnabled(),
       });
+      const hasToolCalls = result.toolCalls.length > 0;
+      const estOutputTokens = estimateUsageEnabled() ? estimateOutputTokens(result) : 0;
       if (isAnthropic) {
+        const content = [];
+        if (result.thought) content.push({ type: "thinking", thinking: result.thought });
+        if (result.text) content.push({ type: "text", text: result.text });
+        for (const tc of result.toolCalls) {
+          content.push({
+            type: "tool_use",
+            id: tc.id,
+            name: tc.name,
+            input: tc.argumentsObj,
+          });
+        }
         return jsonResponse({
           id: requestId,
           type: "message",
           role: "assistant",
           model: chat.model || model.id,
-          content: result.text ? [{ type: "text", text: result.text }] : [],
-          stop_reason: anthropicFinish(result.stopReason),
+          content,
+          stop_reason: anthropicFinish(result.stopReason, hasToolCalls),
           stop_sequence: null,
-          usage: { input_tokens: 0, output_tokens: 0 },
+          usage: { input_tokens: estInputTokens, output_tokens: estOutputTokens },
         });
+      }
+      const message = {
+        role: "assistant",
+        content: result.text || (hasToolCalls ? null : ""),
+      };
+      if (result.thought) {
+        message.reasoning_content = result.thought;
+      }
+      if (hasToolCalls) {
+        message.tool_calls = result.toolCalls.map((tc) => ({
+          id: tc.id,
+          type: "function",
+          function: {
+            name: tc.name,
+            arguments: tc.argumentsJson,
+          },
+        }));
       }
       return jsonResponse({
         id: requestId,
@@ -567,23 +607,19 @@ async function classicFetch(input, init = {}) {
         choices: [
           {
             index: 0,
-            message: { role: "assistant", content: result.text },
-            finish_reason: openAiFinish(result.stopReason),
+            message,
+            finish_reason: openAiFinish(result.stopReason, hasToolCalls),
           },
         ],
-        usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+        usage: {
+          prompt_tokens: estInputTokens,
+          completion_tokens: estOutputTokens,
+          total_tokens: estInputTokens + estOutputTokens,
+        },
       });
     } catch (error) {
-      if (isAnthropic) {
-        return jsonResponse(
-          {
-            type: "error",
-            error: { type: "api_error", message: error.message || String(error) },
-          },
-          502,
-        );
-      }
-      return errorResponse(502, error.message || String(error));
+      const status = classifyErrorStatus(error);
+      return errorResponse(status, error.message || String(error), isAnthropic);
     }
   }
 
@@ -596,10 +632,51 @@ async function classicFetch(input, init = {}) {
   const encoder = new TextEncoder();
   const responseStream = new ReadableStream({
     start: async (controller) => {
-      const send = (event, data) => {
-        const line = isAnthropic ? `event: ${event}\ndata: ${JSON.stringify(data)}\n\n` : `data: ${JSON.stringify(data)}\n\n`;
-        controller.enqueue(encoder.encode(line));
+      let lastWriteAt = Date.now();
+      let closed = false;
+      const safeEnqueue = (str) => {
+        if (closed) return;
+        try {
+          controller.enqueue(encoder.encode(str));
+          lastWriteAt = Date.now();
+        } catch {
+          closed = true;
+        }
       };
+      const send = (event, data) => {
+        const line = isAnthropic
+          ? `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+          : `data: ${JSON.stringify(data)}\n\n`;
+        safeEnqueue(line);
+      };
+
+      // Periodic SSE keepalive while waiting for Devin Cloud to think or
+      // buffer a tool call, preventing client/gateway idle timeouts (499).
+      const keepaliveTimer = setInterval(() => {
+        if (closed || Date.now() - lastWriteAt < SSE_KEEPALIVE_MS - 500) return;
+        if (isAnthropic) {
+          send("ping", { type: "ping" });
+        } else {
+          safeEnqueue(": keepalive\n\n");
+        }
+      }, SSE_KEEPALIVE_MS);
+      keepaliveTimer.unref?.();
+
+      // Anthropic block state tracking (ensures thinking, text & tool_use never overlap)
+      let blockIndex = -1;
+      let openAnthropicThinking = false;
+      let openAnthropicText = false;
+      const closeAnthropicThinking = () => {
+        if (!openAnthropicThinking) return;
+        openAnthropicThinking = false;
+        send("content_block_stop", { type: "content_block_stop", index: blockIndex });
+      };
+      const closeAnthropicText = () => {
+        if (!openAnthropicText) return;
+        openAnthropicText = false;
+        send("content_block_stop", { type: "content_block_stop", index: blockIndex });
+      };
+
       try {
         if (isAnthropic) {
           send("message_start", {
@@ -612,13 +689,8 @@ async function classicFetch(input, init = {}) {
               content: [],
               stop_reason: null,
               stop_sequence: null,
-              usage: { input_tokens: 0, output_tokens: 0 },
+              usage: { input_tokens: estInputTokens, output_tokens: 0 },
             },
-          });
-          send("content_block_start", {
-            type: "content_block_start",
-            index: 0,
-            content_block: { type: "text", text: "" },
           });
         } else {
           send("", {
@@ -629,18 +701,57 @@ async function classicFetch(input, init = {}) {
             choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }],
           });
         }
-        const result = await client.chat({
+
+        const result = await client.chatBridged({
           model,
-          promptText,
+          canonical,
           signal: abortController.signal,
           timeoutMs: timeoutMs(),
           archive: archiveEnabled(),
+          onThought: (delta) => {
+            if (!delta) return;
+            if (isAnthropic) {
+              closeAnthropicText();
+              if (!openAnthropicThinking) {
+                blockIndex += 1;
+                openAnthropicThinking = true;
+                send("content_block_start", {
+                  type: "content_block_start",
+                  index: blockIndex,
+                  content_block: { type: "thinking", thinking: "" },
+                });
+              }
+              send("content_block_delta", {
+                type: "content_block_delta",
+                index: blockIndex,
+                delta: { type: "thinking_delta", thinking: delta },
+              });
+            } else {
+              send("", {
+                id: requestId,
+                object: "chat.completion.chunk",
+                created: createdAt,
+                model: chat.model || model.id,
+                choices: [{ index: 0, delta: { reasoning_content: delta }, finish_reason: null }],
+              });
+            }
+          },
           onText: (delta) => {
             if (!delta) return;
             if (isAnthropic) {
+              closeAnthropicThinking();
+              if (!openAnthropicText) {
+                blockIndex += 1;
+                openAnthropicText = true;
+                send("content_block_start", {
+                  type: "content_block_start",
+                  index: blockIndex,
+                  content_block: { type: "text", text: "" },
+                });
+              }
               send("content_block_delta", {
                 type: "content_block_delta",
-                index: 0,
+                index: blockIndex,
                 delta: { type: "text_delta", text: delta },
               });
             } else {
@@ -653,16 +764,75 @@ async function classicFetch(input, init = {}) {
               });
             }
           },
+          onToolCall: (call) => {
+            if (isAnthropic) {
+              closeAnthropicThinking();
+              closeAnthropicText();
+              blockIndex += 1;
+              send("content_block_start", {
+                type: "content_block_start",
+                index: blockIndex,
+                content_block: {
+                  type: "tool_use",
+                  id: call.id,
+                  name: call.name,
+                  input: {},
+                },
+              });
+              send("content_block_delta", {
+                type: "content_block_delta",
+                index: blockIndex,
+                delta: {
+                  type: "input_json_delta",
+                  partial_json: call.argumentsJson,
+                },
+              });
+              send("content_block_stop", {
+                type: "content_block_stop",
+                index: blockIndex,
+              });
+            } else {
+              send("", {
+                id: requestId,
+                object: "chat.completion.chunk",
+                created: createdAt,
+                model: chat.model || model.id,
+                choices: [
+                  {
+                    index: 0,
+                    delta: {
+                      tool_calls: [
+                        {
+                          index: call.index,
+                          id: call.id,
+                          type: "function",
+                          function: {
+                            name: call.name,
+                            arguments: call.argumentsJson,
+                          },
+                        },
+                      ],
+                    },
+                    finish_reason: null,
+                  },
+                ],
+              });
+            }
+          },
         });
+
+        const hasToolCalls = result.toolCalls.length > 0;
+        const estOutputTokens = estimateUsageEnabled() ? estimateOutputTokens(result) : 0;
         if (isAnthropic) {
-          send("content_block_stop", { type: "content_block_stop", index: 0 });
+          closeAnthropicThinking();
+          closeAnthropicText();
           send("message_delta", {
             type: "message_delta",
             delta: {
-              stop_reason: anthropicFinish(result.stopReason),
+              stop_reason: anthropicFinish(result.stopReason, hasToolCalls),
               stop_sequence: null,
             },
-            usage: { output_tokens: 0 },
+            usage: { output_tokens: estOutputTokens },
           });
           send("message_stop", { type: "message_stop" });
         } else {
@@ -672,30 +842,40 @@ async function classicFetch(input, init = {}) {
             created: createdAt,
             model: chat.model || model.id,
             choices: [
-              { index: 0, delta: {}, finish_reason: openAiFinish(result.stopReason) },
+              {
+                index: 0,
+                delta: {},
+                finish_reason: openAiFinish(result.stopReason, hasToolCalls),
+              },
             ],
-            usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+            usage: {
+              prompt_tokens: estInputTokens,
+              completion_tokens: estOutputTokens,
+              total_tokens: estInputTokens + estOutputTokens,
+            },
           });
-          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          safeEnqueue("data: [DONE]\n\n");
         }
+        closed = true;
         controller.close();
       } catch (error) {
         const message = error?.message || String(error);
+        const status = classifyErrorStatus(error);
         if (isAnthropic) {
           send("error", {
             type: "error",
-            error: { type: "api_error", message },
+            error: { type: anthropicErrorType(status), message },
           });
         } else {
-          controller.enqueue(
-            encoder.encode(
-              `data: ${JSON.stringify({ error: { message, type: "devin_cloud_error" } })}\n\n`,
-            ),
+          safeEnqueue(
+            `data: ${JSON.stringify({ error: { message, type: "devin_cloud_error", code: status } })}\n\n`,
           );
-          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          safeEnqueue("data: [DONE]\n\n");
         }
+        closed = true;
         controller.close();
       } finally {
+        clearInterval(keepaliveTimer);
         signal?.removeEventListener("abort", forwardAbort);
       }
     },
@@ -707,11 +887,25 @@ async function classicFetch(input, init = {}) {
   return new Response(responseStream, {
     status: 200,
     headers: {
-      "content-type": isAnthropic ? "text/event-stream; charset=utf-8" : "text/event-stream; charset=utf-8",
+      "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-cache",
       connection: "keep-alive",
     },
   });
+}
+
+async function resolveClassicModels() {
+  try {
+    const credential = await resolveCredential();
+    const client = getClient(credential);
+    const live = await client.listModels();
+    if (Array.isArray(live) && live.length > 0) {
+      return classicModels(live);
+    }
+  } catch {
+    // Not signed in or offline — return fallback model list cleanly.
+  }
+  return classicModels(CLOUD_MODELS);
 }
 
 async function classicPlugin(_input = {}, _options = {}) {
@@ -720,8 +914,6 @@ async function classicPlugin(_input = {}, _options = {}) {
       provider: PROVIDER_ID,
       async loader(getAuth) {
         let credential = null;
-        // Prefer the live `devin` sign-in so this provider follows the
-        // original Devin plugin when its token changes.
         try {
           credential = await resolveCredential();
         } catch {
@@ -757,6 +949,28 @@ async function classicPlugin(_input = {}, _options = {}) {
           },
         };
       },
+      async usage(getAuth) {
+        try {
+          const stored = await getAuth?.().catch(() => null);
+          let key =
+            stored?.type === "oauth"
+              ? stored.access
+              : stored?.type === "key"
+                ? stored.key
+                : stored?.key || stored?.access || "";
+          if (!key) {
+            const cred = await resolveCredential().catch(() => null);
+            key = cred?.key || "";
+          }
+          return await fetchDevinUsage(key);
+        } catch (error) {
+          return {
+            error: error instanceof Error ? error.message : String(error),
+            windows: [],
+            signIn: "kept",
+          };
+        }
+      },
       methods: [
         {
           type: "oauth",
@@ -773,7 +987,7 @@ async function classicPlugin(_input = {}, _options = {}) {
     provider: {
       id: PROVIDER_ID,
       async models() {
-        return classicModels();
+        return resolveClassicModels();
       },
     },
   };

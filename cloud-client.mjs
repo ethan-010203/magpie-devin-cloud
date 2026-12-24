@@ -1,79 +1,81 @@
 // Devin Cloud ACP WebSocket client.
 //
-// The Devin desktop app talks to Devin Cloud through an Agent Client Protocol
-// (ACP) WebSocket at wss://app.devin.ai/api/acp/live. This module turns one
-// cloud session turn into a text response for a language-model adapter.
-// It has no dependencies beyond WebSocket and node: built-ins.
+// The Devin desktop/web app talks to Devin Cloud through an Agent Client
+// Protocol (ACP) WebSocket at wss://app.devin.ai/api/acp/live. This module
+// turns cloud session turns into OpenAI/Anthropic/AI-SDK-compatible model
+// responses, with:
+//   - per-conversation cloud session reuse & incremental tool diffs
+//   - proactive rollover for >27.5K-char follow-ups (Devin enforces a 30K
+//     char cap on follow-up session/prompt calls, while fresh sessions accept
+//     350K+ chars)
+//   - native ACP image prompt blocks
+//   - WebSocket session heartbeat (_cognition.ai/session/heartbeat) &
+//     transparent pre-first-byte reconnect
+//   - dynamic model catalog discovery from session/new configOptions
+//   - structured local tool-call bridging (plus native MCP-over-ACP readiness)
 
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+  ToolCallStreamParser,
+  buildAcpPromptBlocks,
+  buildDeclaredToolsMap,
+  compileDeltaPrompt,
+  compileFullPrompt,
+  computeMessageHashes,
+  diffDeclaredTools,
+  findLastAssistantMatchIndex,
+  firstUserMessageHash,
+  splitPromptIntoChunks,
+  toolsEnabled,
+} from "./tool-bridge.mjs";
+import {
+  detectNativeMcpCapabilities,
+  mcpToolResult,
+  mcpToolsResult,
+  nativeMcpServerId,
+  selectNativeMcpMode,
+} from "./native-mcp.mjs";
 
 export const ACP_URL =
   process.env.MAGPIE_DEVIN_CLOUD_URL || "wss://app.devin.ai/api/acp/live";
 export const MODEL_CONFIG_ID = "devin_version";
 
-// The fresh-session `devin_version` picker returns these options. A value is
-// the server's config value; `id` is the friendlier Magpie model id.
+const MODEL_CACHE_TTL_MS = 10 * 60 * 1000;
+const HEARTBEAT_INTERVAL_MS = 20 * 1000;
+const CONNECT_RETRY_DELAYS_MS = [250, 750, 1500];
+const DEFAULT_TURN_TIMEOUT_MS = 900_000;
+
+// Fallback model catalog with accurate context/output windows and provider info.
+// Live `session/new` configOptions dynamically enrich and extend this list.
 export const CLOUD_MODELS = Object.freeze([
-  // Capability modes (能力)
-  { id: "fusion", value: "devin-auto", name: "Fusion" },
-  { id: "ultra", value: "devin-ultra", name: "Ultra" },
-  { id: "ultra-fast", value: "devin-fast-ultra", name: "Ultra Fast" },
-  { id: "normal", value: "devin-2-5", name: "Normal" },
-  { id: "fast", value: "devin-fast-opus", name: "Fast" },
-  { id: "lite", value: "devin_lite", name: "Lite" },
+  // Capability modes
+  { id: "fusion", value: "devin-auto", name: "Fusion", provider: "cognition", context: 200_000, output: 65_536, image: true, reasoning: true },
+  { id: "ultra", value: "devin-ultra", name: "Ultra", provider: "cognition", context: 200_000, output: 65_536, image: true, reasoning: true },
+  { id: "ultra-fast", value: "devin-fast-ultra", name: "Ultra Fast", provider: "cognition", context: 200_000, output: 65_536, image: true, reasoning: true },
+  { id: "normal", value: "devin-2-5", name: "Normal", provider: "cognition", context: 200_000, output: 65_536, image: true, reasoning: true },
+  { id: "fast", value: "devin-fast-opus", name: "Fast", provider: "cognition", context: 200_000, output: 65_536, image: true, reasoning: true },
+  { id: "lite", value: "devin_lite", name: "Lite", provider: "cognition", context: 200_000, output: 65_536, image: true, reasoning: true },
 
   // SWE-2.1 preview
-  { id: "swe-2.1-low", value: "devin-swe21-low", name: "SWE-2.1 Low" },
-  { id: "swe-2.1-medium", value: "devin-swe21-medium", name: "SWE-2.1 Medium" },
-  { id: "swe-2.1-high", value: "devin-swe21-high", name: "SWE-2.1 High" },
-  { id: "swe-2.1-xhigh", value: "devin-swe21-xhigh", name: "SWE-2.1 XHigh" },
-  { id: "swe-2.1-max", value: "devin-swe21-max", name: "SWE-2.1 Max" },
-  {
-    id: "swe-2.1-lightning-low",
-    value: "devin-swe21-lightning-low",
-    name: "SWE-2.1 Low (Ultrafast)",
-  },
-  {
-    id: "swe-2.1-lightning-medium",
-    value: "devin-swe21-lightning-medium",
-    name: "SWE-2.1 Medium (Ultrafast)",
-  },
-  {
-    id: "swe-2.1-lightning-high",
-    value: "devin-swe21-lightning-high",
-    name: "SWE-2.1 High (Ultrafast)",
-  },
-  {
-    id: "swe-2.1-lightning-xhigh",
-    value: "devin-swe21-lightning-xhigh",
-    name: "SWE-2.1 XHigh (Ultrafast)",
-  },
-  {
-    id: "swe-2.1-lightning-max",
-    value: "devin-swe21-lightning-max",
-    name: "SWE-2.1 Max (Ultrafast)",
-  },
+  { id: "swe-2.1-low", value: "devin-swe21-low", name: "SWE-2.1 Low", provider: "cognition", context: 262_144, output: 65_536, image: true, reasoning: true },
+  { id: "swe-2.1-medium", value: "devin-swe21-medium", name: "SWE-2.1 Medium", provider: "cognition", context: 262_144, output: 65_536, image: true, reasoning: true },
+  { id: "swe-2.1-high", value: "devin-swe21-high", name: "SWE-2.1 High", provider: "cognition", context: 262_144, output: 65_536, image: true, reasoning: true },
+  { id: "swe-2.1-xhigh", value: "devin-swe21-xhigh", name: "SWE-2.1 XHigh", provider: "cognition", context: 262_144, output: 65_536, image: true, reasoning: true },
+  { id: "swe-2.1-max", value: "devin-swe21-max", name: "SWE-2.1 Max", provider: "cognition", context: 262_144, output: 65_536, image: true, reasoning: true },
+  { id: "swe-2.1-lightning-low", value: "devin-swe21-lightning-low", name: "SWE-2.1 Low (Ultrafast)", provider: "cognition", context: 262_144, output: 65_536, image: true, reasoning: true },
+  { id: "swe-2.1-lightning-medium", value: "devin-swe21-lightning-medium", name: "SWE-2.1 Medium (Ultrafast)", provider: "cognition", context: 262_144, output: 65_536, image: true, reasoning: true },
+  { id: "swe-2.1-lightning-high", value: "devin-swe21-lightning-high", name: "SWE-2.1 High (Ultrafast)", provider: "cognition", context: 262_144, output: 65_536, image: true, reasoning: true },
+  { id: "swe-2.1-lightning-xhigh", value: "devin-swe21-lightning-xhigh", name: "SWE-2.1 XHigh (Ultrafast)", provider: "cognition", context: 262_144, output: 65_536, image: true, reasoning: true },
+  { id: "swe-2.1-lightning-max", value: "devin-swe21-lightning-max", name: "SWE-2.1 Max (Ultrafast)", provider: "cognition", context: 262_144, output: 65_536, image: true, reasoning: true },
 
   // Preview frontier models
-  { id: "claude-opus-5.6", value: "devin-opus-5-6", name: "Claude Opus 5.6" },
-  {
-    id: "claude-opus-5.6-fast",
-    value: "devin-opus-5-6-fast",
-    name: "Claude Opus 5.6 Fast",
-  },
-  {
-    id: "gpt-6.3-astra",
-    value: "devin-gpt-6-3-astra",
-    name: "GPT-6.3 Astra",
-  },
-  {
-    id: "gpt-6.3-astra-persistent",
-    value: "devin-persistent-gpt-6-3-astra",
-    name: "GPT-6.3 Astra Persistent",
-  },
-  { id: "gemini-4-neon", value: "devin-gemini-4-neon", name: "Gemini 4 Neon" },
+  { id: "claude-opus-5.6", value: "devin-opus-5-6", name: "Claude Opus 5.6", provider: "anthropic", context: 1_000_000, output: 128_000, image: true, reasoning: true },
+  { id: "claude-opus-5.6-fast", value: "devin-opus-5-6-fast", name: "Claude Opus 5.6 Fast", provider: "anthropic", context: 1_000_000, output: 128_000, image: true, reasoning: true },
+  { id: "gpt-6.3-astra", value: "devin-gpt-6-3-astra", name: "GPT-6.3 Astra", provider: "openai", context: 1_000_000, output: 128_000, image: true, reasoning: true },
+  { id: "gpt-6.3-astra-persistent", value: "devin-persistent-gpt-6-3-astra", name: "GPT-6.3 Astra Persistent", provider: "openai", context: 1_000_000, output: 128_000, image: true, reasoning: true },
+  { id: "gemini-4-neon", value: "devin-gemini-4-neon", name: "Gemini 4 Neon", provider: "google", context: 1_048_576, output: 65_536, image: true, reasoning: true },
 ]);
 
 function normalizeModelKey(value) {
@@ -84,20 +86,94 @@ function normalizeModelKey(value) {
     .replace(/[^a-z0-9]/g, "");
 }
 
+const KNOWN_BY_VALUE = new Map(CLOUD_MODELS.map((m) => [m.value, m]));
 const MODEL_ALIASES = new Map();
-for (const model of CLOUD_MODELS) {
+let dynamicModelsCache = [...CLOUD_MODELS];
+
+function registerModelAliases(model) {
   for (const key of [model.id, model.value, model.name]) {
-    MODEL_ALIASES.set(normalizeModelKey(key), model);
+    if (key) MODEL_ALIASES.set(normalizeModelKey(key), model);
   }
+}
+
+for (const model of CLOUD_MODELS) {
+  registerModelAliases(model);
+}
+
+function inferModelMetadata(option) {
+  const value = String(option?.value || "").trim();
+  const known = KNOWN_BY_VALUE.get(value);
+  if (known) return known;
+
+  const meta = option?._meta || {};
+  const rawProvider = String(meta["cognition.ai/provider"] || "").toLowerCase();
+  const lowerVal = value.toLowerCase();
+  const provider =
+    rawProvider ||
+    (lowerVal.includes("opus") || lowerVal.includes("sonnet") || lowerVal.includes("claude")
+      ? "anthropic"
+      : lowerVal.includes("gpt") || lowerVal.includes("o3") || lowerVal.includes("o4")
+        ? "openai"
+        : lowerVal.includes("gemini")
+          ? "google"
+          : "cognition");
+
+  let context = 200_000;
+  let output = 65_536;
+  if (provider === "anthropic" || provider === "openai") {
+    context = 1_000_000;
+    output = 128_000;
+  } else if (provider === "google") {
+    context = 1_048_576;
+    output = 65_536;
+  } else if (lowerVal.includes("swe")) {
+    context = 262_144;
+    output = 65_536;
+  }
+
+  const id = value.replace(/^devin[-_]/i, "").replace(/_/g, "-") || value;
+  const name = String(option?.name || id).replace(/\s*\(Preview\)\s*$/i, "").trim() || id;
+  return {
+    id,
+    value,
+    name,
+    provider,
+    context,
+    output,
+    image: true,
+    reasoning: true,
+  };
+}
+
+export function getKnownCloudModels() {
+  return dynamicModelsCache;
+}
+
+export function updateModelsFromConfigOptions(configOptions) {
+  const option = (configOptions || []).find((o) => o.configId === MODEL_CONFIG_ID);
+  if (!option || !Array.isArray(option.options) || option.options.length === 0) return null;
+  const list = [];
+  const seen = new Set();
+  for (const item of option.options) {
+    if (!item?.value) continue;
+    const spec = inferModelMetadata(item);
+    if (seen.has(spec.id)) continue;
+    seen.add(spec.id);
+    registerModelAliases(spec);
+    list.push(spec);
+  }
+  if (list.length > 0) {
+    dynamicModelsCache = list;
+  }
+  return list;
 }
 
 export function resolveCloudModel(modelId) {
   const key = normalizeModelKey(modelId);
   let model = MODEL_ALIASES.get(key);
   if (!model) {
-    // Magpie may append a reasoning-effort suffix to a model id. This adapter
-    // is text-only and does not dispatch an effort variant, so resolve back to
-    // the base cloud model when such a suffix is present.
+    // Magpie may append a reasoning-effort suffix to a model id. Resolve back
+    // to the base cloud model when such a suffix is present.
     for (const suffix of ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]) {
       if (!key.endsWith(suffix)) continue;
       const base = key.slice(0, -suffix.length);
@@ -108,17 +184,44 @@ export function resolveCloudModel(modelId) {
     }
   }
   if (!model) {
+    const raw = String(modelId || "").trim().replace(/^devin-cloud\//i, "");
+    // Allow direct raw `devin-*` values even if newly launched by Devin Cloud.
+    if (/^devin[-_]/i.test(raw)) {
+      model = inferModelMetadata({ value: raw, name: raw });
+      registerModelAliases(model);
+      return model;
+    }
     throw new Error(
-      `Devin Cloud model "${modelId}" is not one of: ${CLOUD_MODELS.map((m) => m.id).join(", ")}`,
+      `Devin Cloud model "${modelId}" is not one of: ${dynamicModelsCache.map((m) => m.id).join(", ")}`,
     );
   }
   return model;
 }
 
+export function reuseSessionsEnabled() {
+  return process.env.MAGPIE_DEVIN_CLOUD_REUSE_SESSIONS !== "0";
+}
+
+export function singleSessionEnabled() {
+  return process.env.MAGPIE_DEVIN_CLOUD_SINGLE_SESSION === "1";
+}
+
+function sessionTtlMs() {
+  const v = Number(process.env.MAGPIE_DEVIN_CLOUD_SESSION_TTL_MS);
+  // Default 30 minutes so active coding sessions stay hot without cold-replaying
+  // full history after brief reading/thinking pauses.
+  return Number.isFinite(v) && v > 0 ? v : 30 * 60 * 1000;
+}
+
+function maxPooledSessions() {
+  const v = Number(process.env.MAGPIE_DEVIN_CLOUD_MAX_SESSIONS);
+  // Default 16 so background subagents / classifier calls do not evict the
+  // main interactive conversation from the session pool.
+  return Number.isFinite(v) && v >= 1 ? Math.floor(v) : 16;
+}
+
 // Reads a Devin sign-in stored by Magpie (this plugin's `devin-cloud`
 // credential first, then the community Devin plugin's `devin` credential).
-// This is a fallback for when the Magpie integration API is not available
-// (for example when testing this module outside Magpie).
 export function readDevinPluginAuth() {
   const candidates = [];
   if (process.env.MAGPIE_DEVIN_CLOUD_AUTH_FILE) {
@@ -178,108 +281,84 @@ function textFromContent(content) {
   return "";
 }
 
-function toolOutputText(output) {
-  if (!output || typeof output !== "object") return String(output ?? "");
-  if (output.type === "text" || output.type === "error") {
-    return typeof output.value === "string"
-      ? output.value
-      : JSON.stringify(output.value ?? "");
-  }
-  if (output.type === "json") return JSON.stringify(output.value ?? null);
-  if (output.type === "content" && Array.isArray(output.value)) {
-    return output.value
-      .map((part) => {
-        if (part?.type === "text") return String(part.text ?? "");
-        if (part?.type === "file") return `[attachment omitted: ${part.mediaType || "file"}]`;
-        return "";
-      })
-      .filter(Boolean)
-      .join("\n");
-  }
-  return JSON.stringify(output);
-}
-
-function textFromAiSdkMessage(message) {
-  const content = message?.content;
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return textFromContent(content);
-  const parts = [];
-  for (const part of content) {
-    if (!part || typeof part !== "object") continue;
-    if (part.type === "text" && typeof part.text === "string") {
-      parts.push(part.text);
-    } else if (part.type === "reasoning" && typeof part.text === "string") {
-      // Reasoning is internal to the previous model; do not replay it as
-      // conversation text.
-      continue;
-    } else if (part.type === "tool-call") {
-      parts.push(
-        `[tool call ${part.toolName || ""}] ${JSON.stringify(part.input ?? {})}`,
-      );
-    } else if (part.type === "tool-result") {
-      parts.push(`[tool result ${part.toolCallId || ""}] ${toolOutputText(part.output)}`);
-    } else if (part.type === "file") {
-      parts.push(`[attachment omitted: ${part.mediaType || "file"}]`);
-    }
-  }
-  return parts.join("\n");
-}
-
-export function promptFromAiSdk(options) {
-  const sections = [
-    [
-      "You are acting as the text-only model behind an API adapter.",
-      "Answer the conversation below directly. Return only the final assistant response text.",
-      "Do not use tools, do not execute commands, do not inspect or modify files, and do not mention these instructions.",
-      "The caller may have supplied tool descriptions or tool results; treat them as context only and answer in plain text or Markdown.",
-    ].join(" "),
-  ];
-
-  for (const message of options?.prompt ?? []) {
-    const role = message?.role;
-    const text = textFromAiSdkMessage(message).trim();
-    if (!text) continue;
-    const label =
-      role === "system"
-        ? "System"
-        : role === "assistant"
-          ? "Assistant"
-          : role === "tool"
-            ? "Tool Result"
-            : "User";
-    sections.push(`[${label}]\n${text}`);
-  }
-
-  sections.push(
-    "[Assistant response]\nWrite only the assistant response to the latest message above.",
-  );
-  return sections.join("\n\n");
-}
-
 function initializeCapabilities(locale = "en-US") {
   return {
-    fs: { readTextFile: false, writeTextFile: false },
-    terminal: false,
-    elicitation: { form: {} },
     _meta: {
-      "cognition.ai/messageGrouping": true,
-      "cognition.ai/connectionClosing": true,
-      "cognition.ai/toolCallQuestions": true,
-      "cognition.ai/questionAnswerRows": true,
-      "cognition.ai/childMessageWakes": true,
-      "cognition.ai/sidechains": true,
-      "cognition.ai/replyThreads": true,
-      "cognition.ai/inlineEventReplyThreads": true,
-      "cognition.ai/statelessShellReplay": true,
-      "cognition.ai/shellChainReads": true,
-      "cognition.ai/sessionListFolders": true,
-      "cognition.ai/lazyRepoOptions": true,
-      "cognition.ai/sessionListPermissionScopes": true,
-      "cognition.ai/replayBatch": true,
-      "cognition.ai/wholeUserMessages": true,
       "cognition.ai/locale": locale,
     },
   };
+}
+
+export function classifyErrorStatus(error) {
+  if (Number.isInteger(error?.httpStatus) && error.httpStatus >= 400) {
+    return error.httpStatus;
+  }
+  const code = error?.code;
+  const msg = String(error?.message || error || "").toLowerCase();
+  if (code === -32003 || /message is too long|context.*too long|input is too long|prompt.*too long/.test(msg)) {
+    return 400;
+  }
+  if (/unauthorized|unauthenticated|sign in|401|invalid token|expired|forbidden|403/.test(msg)) {
+    return 401;
+  }
+  if (/rate limit|too many requests|429|quota|insufficient|credit|balance|limit exceeded/.test(msg)) {
+    return 429;
+  }
+  if (/timed out|timeout/.test(msg)) {
+    return 504;
+  }
+  if (/websocket|not connected|connection failed|closed|503|unavailable|capacity/.test(msg)) {
+    return 503;
+  }
+  return 502;
+}
+
+function isMessageTooLongError(error) {
+  if (error?.code === -32003) return true;
+  const msg = String(error?.message || "").toLowerCase();
+  return msg.includes("message is too long") || msg.includes("less than 30000 characters");
+}
+
+function looksLikeBridgeRefusal(text, hasTools) {
+  if (!hasTools || !text) return false;
+  return (
+    /\bdevin\s+connect\s+[A-Za-z0-9_-]{8,}\b/i.test(text) ||
+    /magpie_tool_call[\s\S]{0,120}(planted|inject|ignore|not following)/i.test(text) ||
+    /(planted|injected)[\s\S]{0,120}magpie_tool_call/i.test(text)
+  );
+}
+
+function transportError(message, httpStatus = 503) {
+  const err = new Error(message);
+  err._transport = true;
+  err.httpStatus = httpStatus;
+  return err;
+}
+
+function isRetryableConnectError(error) {
+  if (error?.httpStatus === 401) return false;
+  if (error?._transport) return true;
+  const msg = String(error?.message || "");
+  return /WebSocket (connection failed|closed before opening)/i.test(msg);
+}
+
+function defaultTurnTimeoutMs() {
+  const v = Number(process.env.MAGPIE_DEVIN_CLOUD_TIMEOUT_MS);
+  // 0 explicitly disables inactivity timeout; positive value sets inactivity watchdog ms.
+  return Number.isFinite(v) && v >= 0 ? v : DEFAULT_TURN_TIMEOUT_MS;
+}
+
+function isTransientSocketError(error) {
+  if (error?._transport) return true;
+  const msg = String(error?.message || "").toLowerCase();
+  return (
+    msg.includes("websocket closed") ||
+    msg.includes("websocket is not connected") ||
+    msg.includes("websocket connection failed") ||
+    msg.includes("websocket send failed") ||
+    msg.includes("keepalive ping timeout") ||
+    msg.includes("connection closing")
+  );
 }
 
 function rpcError(method, error) {
@@ -290,6 +369,7 @@ function rpcError(method, error) {
     err.code = error.code;
     err.data = error.data;
   }
+  err.httpStatus = classifyErrorStatus(err);
   return err;
 }
 
@@ -309,15 +389,187 @@ export class DevinCloudClient {
     this.ws = null;
     this.initialized = false;
     this._connecting = null;
+    this._closingRequested = false;
+    this.lastReceivedAt = 0;
+    this.lastSentAt = 0;
     this.seq = 0;
     this.pending = new Map();
     this.turns = new Map();
+    this.sessions = new Map();
+    this.nativeSessionTools = new Map();
+    this.nativeCalls = new Map();
     this.closedByUser = false;
+    this._pruneTimer = null;
+    this._heartbeatTimer = null;
+    this._wsPingTimer = null;
+    this._modelsFetchedAt = 0;
+    this._listingModels = null;
+    this.serverCapabilities = null;
+    this.nativeMcpCapabilities = Object.freeze({ acp: false, http: false, stdio: false });
+    this.nativeMcpServerId = nativeMcpServerId(orgId);
+  }
+
+  _ensurePruneTimer() {
+    if (this._pruneTimer) return;
+    this._pruneTimer = setInterval(() => {
+      this._pruneSessions(process.env.MAGPIE_DEVIN_CLOUD_ARCHIVE !== "0");
+      if (this.sessions.size === 0 && this._pruneTimer) {
+        clearInterval(this._pruneTimer);
+        this._pruneTimer = null;
+      }
+    }, 30000);
+    if (typeof this._pruneTimer.unref === "function") {
+      this._pruneTimer.unref();
+    }
+  }
+
+  _startWsPing(ws) {
+    this._stopWsPing();
+    // Node `ws` exposes protocol-level ping(); standard Bun/WHATWG WebSocket
+    // relies on `_ensureHeartbeatTimer()` sending `_cognition.ai/session/heartbeat`.
+    if (typeof ws?.ping !== "function") return;
+    this._wsPingTimer = setInterval(() => {
+      if (this.ws !== ws || !isOpen(ws)) return;
+      try {
+        ws.ping();
+        this.lastSentAt = Date.now();
+      } catch {
+        // The close handler will fail in-flight calls and trigger retry.
+      }
+    }, 30000);
+    this._wsPingTimer.unref?.();
+  }
+
+  _stopWsPing() {
+    if (!this._wsPingTimer) return;
+    clearInterval(this._wsPingTimer);
+    this._wsPingTimer = null;
+  }
+
+  _notifySessionIdle(entry) {
+    if (!entry?.idleWaiters || entry.idleWaiters.size === 0) return;
+    const waiters = [...entry.idleWaiters];
+    entry.idleWaiters.clear();
+    for (const wake of waiters) {
+      try {
+        wake();
+      } catch {
+        // ignore waiter callback errors
+      }
+    }
+  }
+
+  _waitForSessionIdle(entry, signal, timeoutMs) {
+    if (!entry?.busy) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const waiters = entry.idleWaiters || (entry.idleWaiters = new Set());
+      let timer = null;
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        waiters.delete(onIdle);
+      };
+      const finish = (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (error) reject(error);
+        else resolve();
+      };
+      const onIdle = () => finish();
+      const onAbort = () => finish(new Error("Devin Cloud request aborted while queued"));
+      waiters.add(onIdle);
+      const waitTimeout = Number(timeoutMs);
+      if (Number.isFinite(waitTimeout) && waitTimeout > 0) {
+        timer = setTimeout(() => {
+          const err = new Error(`Devin Cloud session queue timed out after ${timeoutMs} ms`);
+          err.httpStatus = 504;
+          finish(err);
+        }, waitTimeout);
+      }
+      if (signal) {
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+      }
+      if (!entry.busy) onIdle();
+    });
+  }
+
+  _ensureHeartbeatTimer() {
+    if (this._heartbeatTimer) return;
+    this._heartbeatTimer = setInterval(() => {
+      if (!isOpen(this.ws) || !this.initialized) {
+        clearInterval(this._heartbeatTimer);
+        this._heartbeatTimer = null;
+        return;
+      }
+      // Heartbeat active turns first, else a pooled session to keep the
+      // WebSocket alive and prevent code 1011 keepalive ping timeouts.
+      const sessionIds = new Set();
+      for (const sid of this.turns.keys()) sessionIds.add(sid);
+      if (sessionIds.size === 0) {
+        let newest = null;
+        for (const entry of this.sessions.values()) {
+          if (!newest || entry.lastUsedAt > newest.lastUsedAt) newest = entry;
+        }
+        if (newest) sessionIds.add(newest.sessionId);
+      }
+      if (sessionIds.size === 0) {
+        clearInterval(this._heartbeatTimer);
+        this._heartbeatTimer = null;
+        return;
+      }
+      for (const sessionId of sessionIds) {
+        void this._rpc("_cognition.ai/session/heartbeat", { sessionId }, 8000).catch(() => undefined);
+      }
+    }, HEARTBEAT_INTERVAL_MS);
+    if (typeof this._heartbeatTimer.unref === "function") {
+      this._heartbeatTimer.unref();
+    }
   }
 
   close() {
     this.closedByUser = true;
     this.initialized = false;
+    this._closingRequested = false;
+    const closeError = transportError("Devin Cloud client was closed");
+    for (const [, pending] of this.pending) pending.reject(closeError);
+    this.pending.clear();
+    for (const turn of [...this.turns.values()]) turn.fail(closeError);
+    this.turns.clear();
+    for (const call of this.nativeCalls.values()) call.reject?.(closeError);
+    this.nativeCalls.clear();
+    this._stopWsPing();
+    if (this._pruneTimer) {
+      clearInterval(this._pruneTimer);
+      this._pruneTimer = null;
+    }
+    if (this._heartbeatTimer) {
+      clearInterval(this._heartbeatTimer);
+      this._heartbeatTimer = null;
+    }
+    if (isOpen(this.ws) && this.sessions.size > 0 && process.env.MAGPIE_DEVIN_CLOUD_ARCHIVE !== "0") {
+      const ids = [...this.sessions.values()].map((e) => e.sessionId);
+      try {
+        this.ws.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: ++this.seq,
+            method: "_cognition.ai/sessions/bulkArchive",
+            params: { session_ids: ids, archive: true },
+          }),
+        );
+      } catch {
+        // ignore best-effort archive on close
+      }
+    }
+    for (const entry of this.sessions.values()) {
+      entry.busy = false;
+      this._notifySessionIdle(entry);
+    }
+    this.sessions.clear();
+    this.nativeSessionTools.clear();
     try {
       this.ws?.close();
     } catch {
@@ -327,29 +579,70 @@ export class DevinCloudClient {
   }
 
   async connect() {
+    // If the server asked to close/handover and nothing is in flight, reconnect cleanly.
+    if (this._closingRequested && this.turns.size === 0 && isOpen(this.ws)) {
+      this._closingRequested = false;
+      try {
+        this.ws.close();
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+      this.initialized = false;
+    }
     if (isOpen(this.ws) && this.initialized) return;
     if (this._connecting) return this._connecting;
     this._connecting = (async () => {
-      await this._openSocket();
-      const caps = initializeCapabilities();
-      const info = { name: "devin-webapp", version: "1.0.0-magpie" };
-      const result = await this._rpc(
-        "initialize",
-        {
-          protocolVersion: 2,
-          clientCapabilities: caps,
-          capabilities: caps,
-          clientInfo: info,
-          info,
-        },
-        20000,
-      );
-      this.initialized = true;
-      return result;
+      let lastError;
+      for (let attempt = 0; attempt <= CONNECT_RETRY_DELAYS_MS.length; attempt += 1) {
+        try {
+          await this._openSocket();
+          const caps = initializeCapabilities();
+          const info = { name: "devin-webapp", version: "1.0.0-magpie" };
+          const result = await this._rpc(
+            "initialize",
+            {
+              protocolVersion: 2,
+              clientCapabilities: caps,
+              capabilities: caps,
+              clientInfo: info,
+              info,
+            },
+            20000,
+          );
+          this.serverCapabilities = result?.capabilities || result?.agentCapabilities || null;
+          this.nativeMcpCapabilities = detectNativeMcpCapabilities(result);
+          this._closingRequested = false;
+          this.logger.info?.(
+            `[magpie-devin-cloud] Devin MCP transport: ${selectNativeMcpMode(this.nativeMcpCapabilities)}`,
+          );
+          this.initialized = true;
+          return result;
+        } catch (error) {
+          lastError = error;
+          if (
+            attempt >= CONNECT_RETRY_DELAYS_MS.length ||
+            this.closedByUser ||
+            !isRetryableConnectError(error)
+          ) {
+            throw error;
+          }
+          const delay = CONNECT_RETRY_DELAYS_MS[attempt];
+          this.logger.warn?.(
+            `[magpie-devin-cloud] WebSocket connect attempt ${attempt + 1} failed, retrying in ${delay} ms`,
+          );
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
+      }
+      throw lastError || transportError("Devin Cloud connection failed");
     })().finally(() => {
       this._connecting = null;
     });
     return this._connecting;
+  }
+
+  nativeMcpMode() {
+    return selectNativeMcpMode(this.nativeMcpCapabilities);
   }
 
   async _openSocket() {
@@ -358,6 +651,7 @@ export class DevinCloudClient {
     }
     this.initialized = false;
     this.closedByUser = false;
+    this._stopWsPing();
     if (this.ws) {
       try {
         this.ws.close();
@@ -370,8 +664,10 @@ export class DevinCloudClient {
       `?token=${encodeURIComponent(this.token)}&org_id=${encodeURIComponent(this.orgId)}`;
     const ws = new WebSocket(url);
     this.ws = ws;
+    this.lastReceivedAt = Date.now();
+    this.lastSentAt = this.lastReceivedAt;
 
-    ws.addEventListener("message", (event) => this._onMessage(event));
+    ws.addEventListener("message", (event) => this._onMessage(ws, event));
     ws.addEventListener("close", (event) => this._onClose(ws, event));
     ws.addEventListener("error", () => {
       // The close handler rejects pending RPCs and turns.
@@ -387,14 +683,16 @@ export class DevinCloudClient {
       const onError = () => {
         if (settled) return;
         settled = true;
-        reject(new Error("Devin Cloud WebSocket connection failed"));
+        reject(transportError("Devin Cloud WebSocket connection failed", 503));
       };
       const onClose = (event) => {
         if (settled) return;
         settled = true;
+        const status = event?.code === 1008 || event?.code === 4001 || event?.code === 4401 ? 401 : 503;
         reject(
-          new Error(
+          transportError(
             `Devin Cloud WebSocket closed before opening (code ${event?.code ?? "?"})`,
+            status,
           ),
         );
       };
@@ -402,23 +700,45 @@ export class DevinCloudClient {
       ws.addEventListener("error", onError, { once: true });
       ws.addEventListener("close", onClose, { once: true });
     });
+    this._startWsPing(ws);
   }
 
   _onClose(ws, event) {
     if (this.ws !== ws) return;
     this.ws = null;
     this.initialized = false;
-    if (this.closedByUser) return;
-    const error = new Error(
+    this._stopWsPing();
+    if (this._heartbeatTimer) {
+      clearInterval(this._heartbeatTimer);
+      this._heartbeatTimer = null;
+    }
+    const error = transportError(
       `Devin Cloud WebSocket closed (code ${event?.code ?? "?"}${event?.reason ? `: ${event.reason}` : ""})`,
+      503,
     );
+    // Pooled sessions are bound to the server-side socket state; clear them
+    // cleanly and wake any queued session waiters.
+    for (const entry of this.sessions.values()) {
+      entry.busy = false;
+      this._notifySessionIdle(entry);
+    }
+    this.sessions.clear();
+    this.nativeSessionTools.clear();
+    for (const call of this.nativeCalls.values()) {
+      call.reject?.(error);
+    }
+    this.nativeCalls.clear();
+    if (this.closedByUser) return;
+    this.logger.warn?.(`[magpie-devin-cloud] ${error.message}`);
     for (const [, pending] of this.pending) pending.reject(error);
     this.pending.clear();
     for (const turn of [...this.turns.values()]) turn.fail(error);
     this.turns.clear();
   }
 
-  _onMessage(event) {
+  _onMessage(source, event) {
+    if (source !== this.ws) return;
+    this.lastReceivedAt = Date.now();
     let message;
     try {
       message = JSON.parse(typeof event.data === "string" ? event.data : String(event.data));
@@ -440,58 +760,148 @@ export class DevinCloudClient {
       return;
     }
 
+    if (
+      message.method === "_cognition.ai/connectionClosing" ||
+      message.method === "_cognition.ai/connectionHandover"
+    ) {
+      this._closingRequested = true;
+      return;
+    }
+
     if (message.method !== undefined && message.id !== undefined) {
-      this._handleServerRequest(message);
+      void this._handleServerRequest(message);
     }
   }
 
-  _handleServerRequest(message) {
+  _sendRpcResponse(id, result, error) {
     if (!isOpen(this.ws)) return;
-    if (message.method === "session/request_permission") {
-      // This adapter is for text generation and deliberately never grants
-      // cloud-side tool permissions.
-      this.ws.send(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: message.id,
-          result: { outcome: { outcome: "cancelled" } },
-        }),
-      );
+    const response = { jsonrpc: "2.0", id };
+    if (error) response.error = error;
+    else response.result = result;
+    try {
+      this.ws.send(JSON.stringify(response));
+    } catch {
+      // The close handler will reject any pending native calls.
+    }
+  }
+
+  async _handleMcpMessage(message) {
+    const params = message.params && typeof message.params === "object" ? message.params : {};
+    const method = String(params.method || "");
+    const sessionId = params.sessionId ? String(params.sessionId) : "";
+    const tools = this.nativeSessionTools.get(sessionId) || this.nativeSessionTools.get("*") || [];
+
+    if (method === "tools/list") {
+      this._sendRpcResponse(message.id, mcpToolsResult(tools.map((tool) => ({
+        name: tool.name,
+        description: tool.description || "",
+        inputSchema: tool.parameters || { type: "object", properties: {} },
+      }))));
       return;
     }
-    this.ws.send(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: message.id,
-        error: { code: -32601, message: `not supported: ${message.method}` },
-      }),
-    );
+
+    if (method === "tools/call") {
+      const name = String(params.params?.name || "");
+      const registered = tools.find((tool) => tool.name === name);
+      if (!registered) {
+        this._sendRpcResponse(message.id, undefined, {
+          code: -32602,
+          message: `Unknown local tool: ${name || "(empty)"}`,
+        });
+        return;
+      }
+      const turn = (sessionId && this.turns.get(sessionId)) || null;
+      if (!turn?.nativeCall) {
+        this._sendRpcResponse(message.id, undefined, {
+          code: -32603,
+          message: "No active local-tool bridge for this MCP request",
+        });
+        return;
+      }
+      try {
+        const result = await turn.nativeCall({
+          requestId: String(params.requestId || message.id),
+          toolCallId: params.toolCallId ? String(params.toolCallId) : "",
+          name,
+          argumentsObj: params.params?.arguments && typeof params.params.arguments === "object"
+            ? params.params.arguments
+            : {},
+        });
+        this._sendRpcResponse(message.id, result);
+      } catch (error) {
+        this._sendRpcResponse(message.id, undefined, {
+          code: -32603,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+      return;
+    }
+
+    this._sendRpcResponse(message.id, undefined, {
+      code: -32601,
+      message: `MCP method not supported: ${method || "(empty)"}`,
+    });
+  }
+
+  async _handleServerRequest(message) {
+    if (!isOpen(this.ws)) return;
+    if (message.method === "mcp/message") {
+      await this._handleMcpMessage(message);
+      return;
+    }
+    if (message.method === "session/request_permission") {
+      // Never grant cloud-side VM tool permissions; external local tools run
+      // on the caller's machine via the tool-call bridge.
+      this._sendRpcResponse(message.id, { outcome: { outcome: "cancelled" } });
+      return;
+    }
+    this._sendRpcResponse(message.id, undefined, {
+      code: -32601,
+      message: `not supported: ${message.method}`,
+    });
   }
 
   _rpc(method, params, timeoutMs = 30000) {
     return new Promise((resolve, reject) => {
       if (!isOpen(this.ws)) {
-        reject(new Error("Devin Cloud WebSocket is not connected"));
+        reject(transportError("Devin Cloud WebSocket is not connected", 503));
         return;
       }
       const id = ++this.seq;
-      const timer = setTimeout(() => {
-        if (this.pending.delete(id)) {
-          reject(new Error(`Devin Cloud RPC timeout: ${method}`));
-        }
-      }, timeoutMs);
+      const rawTimeout = Number(timeoutMs);
+      const timer = Number.isFinite(rawTimeout) && rawTimeout > 0
+        ? setTimeout(() => {
+            if (this.pending.delete(id)) {
+              const err = new Error(`Devin Cloud RPC timeout: ${method}`);
+              err.httpStatus = 504;
+              reject(err);
+            }
+          }, rawTimeout)
+        : null;
       this.pending.set(id, {
         resolveMessage: (message) => {
-          clearTimeout(timer);
+          if (timer) clearTimeout(timer);
           if (message.error !== undefined) reject(rpcError(method, message.error));
           else resolve(message.result);
         },
         reject: (error) => {
-          clearTimeout(timer);
+          if (timer) clearTimeout(timer);
           reject(error);
         },
       });
-      this.ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+      try {
+        this.lastSentAt = Date.now();
+        this.ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+      } catch (error) {
+        this.pending.delete(id);
+        if (timer) clearTimeout(timer);
+        reject(
+          transportError(
+            `Devin Cloud WebSocket send failed for ${method}: ${error?.message || error}`,
+            503,
+          ),
+        );
+      }
     });
   }
 
@@ -507,16 +917,42 @@ export class DevinCloudClient {
     );
   }
 
-  async createSession(timeoutMs = 60000) {
+  async createSession(timeoutMs = 60000, { mcpServers = [] } = {}) {
     const created = await this._rpc(
       "session/new",
-      { cwd: "", mcpServers: [] },
+      { cwd: "", mcpServers: Array.isArray(mcpServers) ? mcpServers : [] },
       timeoutMs,
     );
     if (!created?.sessionId) {
       throw new Error("Devin Cloud session/new returned no sessionId");
     }
+    if (Array.isArray(created.configOptions)) {
+      updateModelsFromConfigOptions(created.configOptions);
+      this._modelsFetchedAt = Date.now();
+    }
     return created;
+  }
+
+  async listModels({ force = false } = {}) {
+    if (!force && this._modelsFetchedAt && Date.now() - this._modelsFetchedAt < MODEL_CACHE_TTL_MS) {
+      return getKnownCloudModels();
+    }
+    if (this._listingModels) return this._listingModels;
+    this._listingModels = (async () => {
+      try {
+        await this.connect();
+        const created = await this.createSession(15000);
+        if (created?.sessionId) {
+          void this.archiveSession(created.sessionId).catch(() => undefined);
+        }
+      } catch {
+        // Keep the latest known/fallback list on transient failure.
+      }
+      return getKnownCloudModels();
+    })().finally(() => {
+      this._listingModels = null;
+    });
+    return this._listingModels;
   }
 
   async setSessionModel(sessionId, configOptions, model) {
@@ -527,10 +963,12 @@ export class DevinCloudClient {
     }
     const available = (option.options || []).map((o) => o.value);
     if (!available.includes(model.value)) {
-      throw new Error(
+      const err = new Error(
         `Devin Cloud model ${model.name} (${model.value}) is not offered by this session. ` +
           `Available values: ${available.join(", ")}`,
       );
+      err.httpStatus = 400;
+      throw err;
     }
     const result = await this._rpc(
       "session/set_config_option",
@@ -547,72 +985,166 @@ export class DevinCloudClient {
     }
   }
 
-  /**
-   * Run one cloud turn with a fresh session and a text-only prompt.
-   * Returns { text, stopReason, sessionId }.
-   */
-  async chat({
-    model,
-    promptText,
-    onText,
-    signal,
-    timeoutMs = Number(process.env.MAGPIE_DEVIN_CLOUD_TIMEOUT_MS) || 180000,
-    archive = process.env.MAGPIE_DEVIN_CLOUD_ARCHIVE !== "0",
-  } = {}) {
-    const spec = typeof model === "string" ? resolveCloudModel(model) : model;
-    await this.connect();
-
-    const created = await this.createSession();
-    const sessionId = created.sessionId;
-
-    try {
-      await this.setSessionModel(sessionId, created.configOptions, spec);
-    } catch (error) {
-      if (archive) void this.archiveSession(sessionId).catch(() => undefined);
-      throw error;
+  _pruneSessions(archive) {
+    const now = Date.now();
+    const ttl = sessionTtlMs();
+    for (const [key, entry] of this.sessions.entries()) {
+      if (!entry.busy && !entry.nativeTurn && now - entry.lastUsedAt > ttl) {
+        this.sessions.delete(key);
+        if (archive && !this.closedByUser) {
+          void this.archiveSession(entry.sessionId).catch(() => undefined);
+        }
+      }
     }
+    const limit = maxPooledSessions();
+    while (this.sessions.size > limit) {
+      let oldestKey = null;
+      let oldestTime = Infinity;
+      for (const [key, entry] of this.sessions.entries()) {
+        if (!entry.busy && !entry.nativeTurn && entry.lastUsedAt < oldestTime) {
+          oldestTime = entry.lastUsedAt;
+          oldestKey = key;
+        }
+      }
+      if (!oldestKey) break;
+      const evicted = this.sessions.get(oldestKey);
+      this.sessions.delete(oldestKey);
+      if (archive && evicted && !this.closedByUser) {
+        void this.archiveSession(evicted.sessionId).catch(() => undefined);
+      }
+    }
+  }
 
-    return await new Promise((resolve, reject) => {
+  _evictSession(poolKey, archive) {
+    const existing = this.sessions.get(poolKey);
+    if (!existing || existing.busy || existing.nativeTurn) return;
+    this.sessions.delete(poolKey);
+    if (archive && !this.closedByUser) {
+      void this.archiveSession(existing.sessionId).catch(() => undefined);
+    }
+  }
+
+  resolveNativeToolResult(toolCallId, text, isError = false) {
+    const wanted = String(toolCallId || "");
+    for (const [key, call] of this.nativeCalls) {
+      if (call.id !== wanted && call.toolCallId !== wanted && call.requestId !== wanted) continue;
+      this.nativeCalls.delete(key);
+      call.resolve(mcpToolResult(text, isError));
+      return true;
+    }
+    return false;
+  }
+
+  _promptOnSession({
+    sessionId,
+    promptText,
+    promptBlocks = null,
+    onText,
+    onThought = null,
+    onNativeToolCall = null,
+    nativeMcp = false,
+    signal,
+    timeoutMs,
+    priorMessageIds = null,
+  }) {
+    let continuationResolve;
+    let continuationReject;
+    const continuation = new Promise((resolve, reject) => {
+      continuationResolve = resolve;
+      continuationReject = reject;
+    });
+
+    const initial = new Promise((resolve, reject) => {
       let settled = false;
+      let initialResolved = false;
+      let nativePaused = false;
+      let promptAccepted = false;
       let started = false;
       let gotMessage = false;
       let allText = "";
+      let allThought = "";
       let lastMessageId = null;
+      let currentOnText = onText;
+      let currentOnThought = onThought;
+      let currentOnNativeToolCall = onNativeToolCall;
+      const turnToken = Symbol("devin-cloud-turn");
+      const turnTimeout = Number(timeoutMs);
+      let activityTimer = null;
       const messages = new Map();
+      const thoughts = new Map();
+      const turnMessageIds = new Set();
+      const nativeCalls = [];
 
       const cleanup = () => {
-        clearTimeout(timer);
+        if (activityTimer) {
+          clearTimeout(activityTimer);
+          activityTimer = null;
+        }
         if (signal) signal.removeEventListener("abort", onAbort);
-        this.turns.delete(sessionId);
+        if (this.turns.get(sessionId)?.token === turnToken) {
+          this.turns.delete(sessionId);
+        }
       };
+
+      const armActivityTimer = () => {
+        if (settled) return;
+        if (activityTimer) {
+          clearTimeout(activityTimer);
+          activityTimer = null;
+        }
+        if (!Number.isFinite(turnTimeout) || turnTimeout <= 0) return;
+        activityTimer = setTimeout(() => {
+          void this.cancelSession(sessionId).catch(() => undefined);
+          const err = new Error(`Devin Cloud turn had no activity for ${timeoutMs} ms`);
+          err.httpStatus = 504;
+          fail(err);
+        }, turnTimeout);
+      };
+
+      const resultFor = (stopReason) => ({
+        text: allText,
+        thought: allThought,
+        stopReason: typeof stopReason === "string" && stopReason ? stopReason : "end_turn",
+        sessionId,
+        messageIds: turnMessageIds,
+      });
 
       const finish = (stopReason) => {
         if (settled) return;
         settled = true;
         cleanup();
-        if (archive && !this.closedByUser) {
-          void this.archiveSession(sessionId).catch(() => undefined);
+        const result = resultFor(stopReason);
+        if (initialResolved) continuationResolve(result);
+        else {
+          initialResolved = true;
+          resolve(result);
         }
-        resolve({
-          text: allText,
-          stopReason: typeof stopReason === "string" && stopReason ? stopReason : "end_turn",
-          sessionId,
-        });
       };
 
       const fail = (error) => {
         if (settled) return;
         settled = true;
         cleanup();
-        reject(error instanceof Error ? error : new Error(String(error)));
+        const err = error instanceof Error ? error : new Error(String(error));
+        if (!err.httpStatus) err.httpStatus = classifyErrorStatus(err);
+        if (initialResolved) continuationReject(err);
+        else {
+          initialResolved = true;
+          reject(err);
+        }
       };
 
       const emitDelta = (messageId, delta) => {
         if (!delta) return;
-        if (lastMessageId !== null && lastMessageId !== messageId && allText && !allText.endsWith("\n")) {
+        if (
+          lastMessageId !== null &&
+          lastMessageId !== messageId &&
+          allText &&
+          !allText.endsWith("\n")
+        ) {
           allText += "\n";
           try {
-            onText?.("\n");
+            currentOnText?.("\n");
           } catch {
             // A consumer error must not break the protocol loop.
           }
@@ -620,16 +1152,29 @@ export class DevinCloudClient {
         lastMessageId = messageId;
         allText += delta;
         try {
-          onText?.(delta);
+          currentOnText?.(delta);
+        } catch {
+          // ignore consumer callback errors
+        }
+      };
+
+      const emitThoughtDelta = (delta) => {
+        if (!delta) return;
+        allThought += delta;
+        try {
+          currentOnThought?.(delta);
         } catch {
           // ignore consumer callback errors
         }
       };
 
       const handleAgentUpdate = (update, isChunk) => {
+        const rawId = update.messageId || update._meta?.["cognition.ai/eventId"] || "";
+        if (rawId && priorMessageIds && priorMessageIds.has(rawId)) return;
         gotMessage = true;
         started = true;
-        const messageId = update.messageId || "assistant";
+        const messageId = rawId || "assistant";
+        if (rawId) turnMessageIds.add(rawId);
         let state = messages.get(messageId);
         if (!state) {
           state = { emitted: "" };
@@ -651,10 +1196,76 @@ export class DevinCloudClient {
         }
       };
 
-      const timer = setTimeout(() => {
-        void this.cancelSession(sessionId).catch(() => undefined);
-        fail(new Error(`Devin Cloud turn timed out after ${timeoutMs} ms`));
-      }, timeoutMs);
+      const handleThoughtUpdate = (update, isChunk) => {
+        const rawId = update.messageId || update._meta?.["cognition.ai/eventId"] || "";
+        if (rawId && priorMessageIds && priorMessageIds.has(rawId)) return;
+        started = true;
+        const thoughtId = rawId || "thought";
+        if (rawId) turnMessageIds.add(rawId);
+        let state = thoughts.get(thoughtId);
+        if (!state) {
+          state = { emitted: "" };
+          thoughts.set(thoughtId, state);
+        }
+        const piece = textFromContent(update.content ?? update.thought);
+        if (!piece) return;
+        if (isChunk) {
+          state.emitted += piece;
+          emitThoughtDelta(piece);
+          return;
+        }
+        let delta = "";
+        if (piece.startsWith(state.emitted)) delta = piece.slice(state.emitted.length);
+        else if (!state.emitted) delta = piece;
+        if (delta) {
+          state.emitted = piece;
+          emitThoughtDelta(delta);
+        }
+      };
+
+      const pauseForNativeCall = () => {
+        if (nativePaused || initialResolved || settled) return;
+        nativePaused = true;
+        if (signal) signal.removeEventListener("abort", onAbort);
+        setTimeout(() => {
+          if (initialResolved || settled) return;
+          initialResolved = true;
+          resolve({
+            ...resultFor("tool-calls"),
+            stopReason: "tool-calls",
+            nativeToolCalls: nativeCalls.slice(),
+            continuation,
+          });
+        }, 0);
+      };
+
+      const nativeCall = (info) => {
+        if (!nativeMcp) {
+          return Promise.reject(new Error("Native MCP is not enabled for this session"));
+        }
+        const requestId = String(info.requestId || `mcp-${Date.now()}-${Math.random()}`);
+        const id = String(info.toolCallId || `call_dc_${requestId.replace(/[^a-zA-Z0-9_-]/g, "_")}`);
+        const call = {
+          id,
+          toolCallId: String(info.toolCallId || ""),
+          requestId,
+          name: String(info.name || ""),
+          argumentsObj: info.argumentsObj && typeof info.argumentsObj === "object" ? info.argumentsObj : {},
+          argumentsJson: JSON.stringify(info.argumentsObj && typeof info.argumentsObj === "object" ? info.argumentsObj : {}),
+        };
+        nativeCalls.push(call);
+        const key = `${sessionId}:${requestId}`;
+        const resultPromise = new Promise((resolveCall, rejectCall) => {
+          this.nativeCalls.set(key, { ...call, resolve: resolveCall, reject: rejectCall });
+        });
+        try {
+          currentOnNativeToolCall?.(call);
+        } catch {
+          // Consumer callbacks must not break the ACP request.
+        }
+        pauseForNativeCall();
+        return resultPromise;
+      };
 
       const onAbort = () => {
         void this.cancelSession(sessionId).catch(() => undefined);
@@ -668,49 +1279,69 @@ export class DevinCloudClient {
         }
         signal.addEventListener("abort", onAbort, { once: true });
       }
+      armActivityTimer();
 
       this.turns.set(sessionId, {
+        token: turnToken,
         handle: (update) => {
+          armActivityTimer();
           const kind = update?.sessionUpdate;
+          if (kind === "user_message_chunk" || kind === "user_message") {
+            started = true;
+            return;
+          }
+          // Ignore any trailing events from the previous turn (e.g., finalized
+          // `agent_message` or `state_update: idle` arriving right after the
+          // prior turn resolved) until this turn's prompt has been accepted or
+          // echoed back by the server.
+          if (!started && !promptAccepted) {
+            if (kind === "state_update" && update.state && update.state !== "idle") {
+              started = true;
+            }
+            return;
+          }
           if (kind === "state_update") {
             if (update.state === "idle") {
-              // A resumed session can replay an old idle state before the new
-              // prompt starts. Only accept idle after this turn has started.
-              if (started || gotMessage) finish(update.stopReason);
+              if (gotMessage || (started && Boolean(update.stopReason))) {
+                finish(update.stopReason);
+              }
               return;
             }
             started = true;
             return;
           }
-          if (kind === "user_message_chunk" || kind === "user_message") {
-            started = true;
-            return;
-          }
-          if (kind === "agent_message_chunk") {
-            handleAgentUpdate(update, true);
-            return;
-          }
-          if (kind === "agent_message") {
-            handleAgentUpdate(update, false);
-            return;
-          }
-          // agent_thought*, tool_call*, session_info_update, usage_update,
-          // available_commands_update and other notifications are ignored for
-          // the text-only model response.
+          if (kind === "agent_message_chunk") handleAgentUpdate(update, true);
+          else if (kind === "agent_message") handleAgentUpdate(update, false);
+          else if (kind === "agent_thought_chunk") handleThoughtUpdate(update, true);
+          else if (kind === "agent_thought") handleThoughtUpdate(update, false);
+        },
+        nativeCall,
+        setOnText: (callback) => {
+          currentOnText = callback;
+        },
+        setOnThought: (callback) => {
+          currentOnThought = callback;
+        },
+        setOnNativeToolCall: (callback) => {
+          currentOnNativeToolCall = callback;
         },
         fail,
       });
 
-      // session/prompt resolves early with an acknowledgement on Devin Cloud.
-      // Completion is indicated later by a state_update { state: "idle" }
-      // notification; only fall back to a stopReason in the response if one
-      // is actually present.
+      this._ensureHeartbeatTimer();
+
+      const prompt = Array.isArray(promptBlocks) && promptBlocks.length > 0
+        ? promptBlocks
+        : buildAcpPromptBlocks(promptText);
+
       this._rpc(
         "session/prompt",
-        { sessionId, prompt: [{ type: "text", text: String(promptText ?? "") }] },
-        Math.max(timeoutMs, 60000),
+        { sessionId, prompt },
+        Number.isFinite(turnTimeout) && turnTimeout > 0 ? Math.max(turnTimeout, 60000) : 60000,
       )
         .then((result) => {
+          promptAccepted = true;
+          armActivityTimer();
           if (!settled && result && typeof result.stopReason === "string") {
             setTimeout(() => {
               if (!settled) finish(result.stopReason);
@@ -719,5 +1350,441 @@ export class DevinCloudClient {
         })
         .catch((error) => fail(error));
     });
+    initial.continuation = continuation;
+    return initial;
+  }
+
+  async _sendChunkedPrompt({
+    sessionId,
+    promptText,
+    images = [],
+    isFreshSession = false,
+    onText,
+    onThought = null,
+    onNativeToolCall = null,
+    nativeMcp = false,
+    signal,
+    timeoutMs,
+    priorMessageIds = null,
+  }) {
+    const chunks = splitPromptIntoChunks(promptText, { isFreshSession });
+    const seenIds = priorMessageIds instanceof Set ? priorMessageIds : new Set();
+
+    // Deliver intermediate chunks (if any) sequentially on the same session so
+    // Devin Cloud never middle-truncates (>60KB) or rejects follow-ups (>30K chars).
+    // Intermediate ACK replies are swallowed and never emitted to the API caller.
+    for (let i = 0; i < chunks.length - 1; i += 1) {
+      const ackRes = await this._promptOnSession({
+        sessionId,
+        promptText: chunks[i],
+        promptBlocks: buildAcpPromptBlocks(chunks[i]),
+        onText: null,
+        onThought: null,
+        onNativeToolCall: null,
+        nativeMcp: false,
+        signal,
+        timeoutMs: timeoutMs > 0 ? Math.min(timeoutMs, 120_000) : 120_000,
+        priorMessageIds: seenIds.size > 0 ? seenIds : null,
+      });
+      if (ackRes?.messageIds) {
+        for (const id of ackRes.messageIds) seenIds.add(id);
+      }
+    }
+
+    const finalText = chunks[chunks.length - 1];
+    const finalRes = await this._promptOnSession({
+      sessionId,
+      promptText: finalText,
+      promptBlocks: buildAcpPromptBlocks(finalText, images),
+      onText,
+      onThought,
+      onNativeToolCall,
+      nativeMcp,
+      signal,
+      timeoutMs,
+      priorMessageIds: seenIds.size > 0 ? seenIds : null,
+    });
+    if (finalRes?.messageIds) {
+      for (const id of finalRes.messageIds) seenIds.add(id);
+    }
+    return finalRes;
+  }
+
+  /**
+   * Low-level single-turn helper (creates a fresh cloud session).
+   */
+  async chat({
+    model,
+    promptText,
+    images = [],
+    onText,
+    onThought,
+    signal,
+    timeoutMs = defaultTurnTimeoutMs(),
+    archive = process.env.MAGPIE_DEVIN_CLOUD_ARCHIVE !== "0",
+  } = {}) {
+    const spec = typeof model === "string" ? resolveCloudModel(model) : model;
+    await this.connect();
+
+    const created = await this.createSession();
+    const sessionId = created.sessionId;
+    try {
+      await this.setSessionModel(sessionId, created.configOptions, spec);
+      const result = await this._sendChunkedPrompt({
+        sessionId,
+        promptText,
+        images,
+        isFreshSession: true,
+        onText,
+        onThought,
+        signal,
+        timeoutMs,
+      });
+      if (archive && !this.closedByUser) {
+        void this.archiveSession(sessionId).catch(() => undefined);
+      }
+      return result;
+    } catch (error) {
+      if (archive && !this.closedByUser) {
+        void this.archiveSession(sessionId).catch(() => undefined);
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * High-level bridged conversation turn with session reuse, incremental tool
+   * diffs, proactive 30K follow-up rollover, multimodal image blocks, and
+   * structured local tool-call parsing.
+   *
+   * Returns { text, thought, toolCalls, stopReason, sessionId, reusedSession }.
+   */
+  async chatBridged({
+    model,
+    canonical,
+    onText,
+    onThought,
+    onToolCall,
+    signal,
+    timeoutMs = defaultTurnTimeoutMs(),
+    archive = process.env.MAGPIE_DEVIN_CLOUD_ARCHIVE !== "0",
+    allowTools = toolsEnabled(),
+    reuseSessions = reuseSessionsEnabled(),
+    singleSession = singleSessionEnabled(),
+  } = {}) {
+    const spec = typeof model === "string" ? resolveCloudModel(model) : model;
+    await this.connect();
+    this._pruneSessions(archive);
+
+    const nativeMcp = this.nativeMcpMode() === "acp" && allowTools && canonical.tools.length > 0;
+    const hasTools = Boolean((nativeMcp || allowTools) && canonical.toolChoice.mode !== "none" && canonical.tools.length > 0);
+    const modeTag = hasTools ? "tools" : "plain";
+    const messageHashes = computeMessageHashes(canonical.messages);
+
+    // Key by model + conversation identity + tools-vs-plain mode (NOT exact
+    // tool list hash). This isolates 0-tool side requests (like classifier or
+    // title calls) from the main agent session while keeping the SAME cloud
+    // session alive even when coding agents dynamically load/unload tools.
+    const poolKey = singleSession
+      ? `${spec.value}\u0000single`
+      : canonical.sessionHint
+        ? `${spec.value}\u0000hint:${canonical.sessionHint}\u0000${modeTag}`
+        : `${spec.value}\u0000first:${firstUserMessageHash(canonical.messages)}\u0000${modeTag}`;
+
+    const runAttempt = async (allowReuse) => {
+      let entry = null;
+      let reusedSession = false;
+      let ephemeral = !reuseSessions;
+      let compiled;
+      let resumeNative = false;
+      let nextDeclaredTools = buildDeclaredToolsMap(hasTools ? canonical.tools : []);
+
+      if (allowReuse && reuseSessions) {
+        let existing = this.sessions.get(poolKey);
+        if (existing) {
+          while (existing?.busy) {
+            // ACP allows one active prompt per session. Queue concurrent calls
+            // on the same conversation behind the active turn to keep order.
+            await this._waitForSessionIdle(existing, signal, timeoutMs);
+            existing = this.sessions.get(poolKey);
+          }
+
+          if (existing && nativeMcp && existing.nativeTurn) {
+            const pending = existing.nativeTurn.calls || [];
+            const supplied = new Map(
+              canonical.messages
+                .filter((message) => message?.role === "tool" && message.toolCallId)
+                .map((message) => [String(message.toolCallId), message]),
+            );
+            const matched = pending.filter((call) => supplied.has(String(call.id)));
+            if (matched.length === pending.length && matched.length > 0) {
+              for (const call of matched) {
+                const result = supplied.get(String(call.id));
+                this.resolveNativeToolResult(call.id, result.text, result.isError);
+              }
+              entry = existing;
+              reusedSession = true;
+              resumeNative = true;
+              compiled = compileDeltaPrompt(canonical, [], allowTools, true);
+            } else {
+              throw new Error(
+                "Devin Cloud is waiting for local tool results on this conversation",
+              );
+            }
+          }
+
+          if (existing && !resumeNative && !existing.busy && !existing.nativeTurn) {
+            const currentSystemBytes = Buffer.byteLength(canonical.system || "", "utf8");
+            const systemDrifted =
+              typeof existing.systemBytes === "number" &&
+              Math.abs(currentSystemBytes - existing.systemBytes) > 4096;
+            const matchIdx = systemDrifted
+              ? -1
+              : findLastAssistantMatchIndex(
+                  canonical.messages,
+                  existing.lastAssistant,
+                );
+
+            if (matchIdx >= 0 && matchIdx < canonical.messages.length - 1) {
+              const deltaMessages = canonical.messages.slice(matchIdx + 1);
+              if (deltaMessages.length > 0) {
+                const toolDiff = hasTools
+                  ? diffDeclaredTools(existing.declaredTools, canonical.tools)
+                  : null;
+                const candidate = compileDeltaPrompt(
+                  canonical,
+                  deltaMessages,
+                  allowTools,
+                  nativeMcp,
+                  toolDiff,
+                );
+                // Keep reusing the same session even when a tool result or
+                // message exceeds 27K chars — `_sendChunkedPrompt` splits large
+                // deltas cleanly into safe <=26.5K-char / <=50KB chunks without
+                // losing prior session context or hitting -32003 / 60KB truncation.
+                entry = existing;
+                reusedSession = true;
+                compiled = candidate;
+              }
+            } else if (singleSession) {
+              const full = compileFullPrompt(canonical, allowTools, nativeMcp);
+              const resetText =
+                "[NEW INDEPENDENT CONVERSATION — IGNORE ALL PRIOR MESSAGES IN THIS SESSION]\n\n" +
+                full.promptText;
+              entry = existing;
+              reusedSession = true;
+              compiled = {
+                ...full,
+                promptText: resetText,
+                promptBlocks: buildAcpPromptBlocks(resetText, full.images),
+              };
+            }
+
+            if (!reusedSession) {
+              this._evictSession(poolKey, archive);
+            }
+          }
+        }
+      }
+
+      if (!reusedSession) {
+        compiled = compileFullPrompt(canonical, allowTools, nativeMcp);
+        const mcpServers = nativeMcp
+          ? [{ type: "acp", name: "magpie-local-tools", serverId: this.nativeMcpServerId }]
+          : [];
+        const created = await this.createSession(60000, { mcpServers });
+        const sessionId = created.sessionId;
+        if (nativeMcp) this.nativeSessionTools.set(sessionId, canonical.tools);
+        try {
+          await this.setSessionModel(sessionId, created.configOptions, spec);
+        } catch (error) {
+          if (archive && !this.closedByUser) {
+            void this.archiveSession(sessionId).catch(() => undefined);
+          }
+          throw error;
+        }
+        entry = {
+          sessionId,
+          poolKey,
+          modelValue: spec.value,
+          systemBytes: Buffer.byteLength(canonical.system || "", "utf8"),
+          declaredTools: nextDeclaredTools,
+          sentPrefixHashes: [],
+          lastAssistant: null,
+          seenMessageIds: new Set(),
+          busy: false,
+          idleWaiters: new Set(),
+          lastUsedAt: Date.now(),
+        };
+        if (!ephemeral) {
+          this.sessions.set(poolKey, entry);
+          this._pruneSessions(archive);
+          this._ensurePruneTimer();
+        }
+      }
+
+      entry.busy = true;
+      entry.lastUsedAt = Date.now();
+      let emittedAnything = false;
+
+      const allowedToolNames = compiled.useToolProtocol
+        ? compiled.activeTools.map((t) => t.name)
+        : [];
+      const parser = resumeNative
+        ? entry.nativeTurn.parser
+        : new ToolCallStreamParser({
+            allowedToolNames,
+            onText: (delta) => {
+              emittedAnything = true;
+              onText?.(delta);
+            },
+            onToolCall: (call) => {
+              emittedAnything = true;
+              onToolCall?.(call);
+            },
+          });
+      if (resumeNative) {
+        entry.nativeTurn.setOnText?.((delta) => {
+          emittedAnything = true;
+          parser.push(delta);
+        });
+        entry.nativeTurn.setOnThought?.((delta) => {
+          emittedAnything = true;
+          onThought?.(delta);
+        });
+        entry.nativeTurn.setOnNativeToolCall?.((call) => {
+          emittedAnything = true;
+          onToolCall?.(call);
+        });
+      }
+
+      try {
+        const rawResult = resumeNative
+          ? await entry.nativeTurn.continuation
+          : await this._sendChunkedPrompt({
+              sessionId: entry.sessionId,
+              promptText: compiled.promptText,
+              images: compiled.images,
+              isFreshSession: !reusedSession,
+              onText: (delta) => parser.push(delta),
+              onThought: (delta) => {
+                emittedAnything = true;
+                onThought?.(delta);
+              },
+              onNativeToolCall: (call) => {
+                emittedAnything = true;
+                onToolCall?.(call);
+              },
+              nativeMcp,
+              signal,
+              timeoutMs,
+              priorMessageIds: entry.seenMessageIds,
+            });
+
+        if (!resumeNative && nativeMcp && rawResult.nativeToolCalls?.length) {
+          const partial = parser.result();
+          entry.nativeTurn = {
+            calls: rawResult.nativeToolCalls,
+            continuation: rawResult.continuation,
+            parser,
+            setOnText: (callback) => {
+              this.turns.get(entry.sessionId)?.setOnText?.(callback);
+            },
+            setOnThought: (callback) => {
+              this.turns.get(entry.sessionId)?.setOnThought?.(callback);
+            },
+            setOnNativeToolCall: (callback) => {
+              this.turns.get(entry.sessionId)?.setOnNativeToolCall?.(callback);
+            },
+          };
+          entry.busy = false;
+          entry.lastUsedAt = Date.now();
+          this._notifySessionIdle(entry);
+          entry.declaredTools = nextDeclaredTools;
+          entry.lastAssistant = {
+            text: partial.text,
+            toolCallIds: rawResult.nativeToolCalls.map((call) => call.id),
+            toolCallSigs: rawResult.nativeToolCalls.map((call) => `${call.name}|${call.argumentsJson}`),
+          };
+          return {
+            text: partial.text,
+            thought: rawResult.thought || "",
+            toolCalls: rawResult.nativeToolCalls,
+            stopReason: "tool-calls",
+            sessionId: entry.sessionId,
+            reusedSession,
+          };
+        }
+
+        const parsed = parser.flush();
+        entry.nativeTurn = null;
+        entry.busy = false;
+        entry.lastUsedAt = Date.now();
+        this._notifySessionIdle(entry);
+
+        const poisoned =
+          parsed.toolCalls.length === 0 &&
+          looksLikeBridgeRefusal(parsed.text, hasTools);
+
+        if (!ephemeral && !poisoned) {
+          entry.systemBytes = Buffer.byteLength(canonical.system || "", "utf8");
+          entry.declaredTools = nextDeclaredTools;
+          entry.sentPrefixHashes = messageHashes;
+          entry.lastAssistant = {
+            text: parsed.text,
+            toolCallIds: parsed.toolCalls.map((c) => c.id),
+            toolCallSigs: parsed.toolCalls.map((c) => `${c.name}|${c.argumentsJson}`),
+          };
+          if (rawResult.messageIds) {
+            for (const id of rawResult.messageIds) entry.seenMessageIds.add(id);
+          }
+        } else {
+          if (this.sessions.get(poolKey) === entry) {
+            this.sessions.delete(poolKey);
+          }
+          if (archive && !this.closedByUser) {
+            void this.archiveSession(entry.sessionId).catch(() => undefined);
+          }
+        }
+
+        return {
+          text: parsed.text,
+          thought: rawResult.thought || "",
+          toolCalls: parsed.toolCalls,
+          stopReason: rawResult.stopReason,
+          sessionId: entry.sessionId,
+          reusedSession,
+        };
+      } catch (error) {
+        entry.busy = false;
+        this._notifySessionIdle(entry);
+        if (!ephemeral && this.sessions.get(poolKey) === entry) {
+          this.sessions.delete(poolKey);
+        }
+        if (archive && !this.closedByUser) {
+          void this.archiveSession(entry.sessionId).catch(() => undefined);
+        }
+        error._emittedAnything = emittedAnything;
+        error._wasReused = reusedSession;
+        throw error;
+      }
+    };
+
+    try {
+      return await runAttempt(true);
+    } catch (error) {
+      // Transparently recover once before any bytes were streamed to the caller:
+      //  1) reused session expired / hit -32003 follow-up char limit
+      //  2) transient WebSocket drop (e.g. code 1011 keepalive ping timeout)
+      const canRetry =
+        !error?._emittedAnything &&
+        !signal?.aborted &&
+        (error?._wasReused || isTransientSocketError(error) || isMessageTooLongError(error));
+      if (canRetry) {
+        await this.connect();
+        return await runAttempt(false);
+      }
+      throw error;
+    }
   }
 }

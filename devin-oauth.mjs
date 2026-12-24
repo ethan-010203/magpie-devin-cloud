@@ -155,10 +155,19 @@ export async function browserSignIn() {
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const html = (code, body) => {
-      res.writeHead(code, { "Content-Type": "text/html; charset=utf-8" });
+      res.writeHead(code, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store, max-age=0",
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+        "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff",
+      });
       res.end(body);
     };
     if (url.pathname !== "/callback") return res.writeHead(404).end();
+    if (req.method !== "GET") {
+      return res.writeHead(405, { Allow: "GET" }).end();
+    }
     const query = url.searchParams;
     if (over) {
       return html(200, page(false, "This sign-in is over", "Start it again."));
@@ -233,4 +242,81 @@ export function v2Credential(methodID, result) {
     expires: 0,
     metadata: result.metadata,
   };
+}
+
+// Reads Devin account plan/quota windows for Magpie's account usage card.
+export async function fetchDevinUsage(key) {
+  if (!key) return { error: "Devin Cloud isn't signed in", windows: [], signIn: "kept" };
+  try {
+    const res = await fetch(SERVER + USER_STATUS, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+      },
+      body: JSON.stringify({
+        metadata: {
+          ideName: "devin-cli",
+          ideVersion: CLI_VERSION,
+          extensionName: "devin-cli",
+          extensionVersion: CLI_VERSION,
+          apiKey: key,
+          locale: "en",
+          os: process.platform === "win32" ? "windows" : process.platform,
+        },
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const text = await res.text();
+    if (res.status === 401) {
+      return { error: "Devin Cloud sign-in expired", windows: [], signIn: "expired" };
+    }
+    if (!res.ok) {
+      return {
+        error: `Devin status failed: ${res.status} ${text.slice(0, 160)}`,
+        windows: [],
+        signIn: "kept",
+      };
+    }
+    const status = JSON.parse(text || "{}")?.userStatus ?? {};
+    const st = status.planStatus ?? {};
+    const info = st.planInfo ?? {};
+    const num = (v) =>
+      typeof v === "number"
+        ? v
+        : typeof v === "string" && v.trim() && !Number.isNaN(Number(v))
+          ? Number(v)
+          : 0;
+    const windows = [];
+    const quota = info.billingStrategy === "BILLING_STRATEGY_QUOTA";
+    for (const [name, span, left, reset, hide] of [
+      ["1 day", 24 * 3600, st.dailyQuotaRemainingPercent, st.dailyQuotaResetAtUnix, info.hideDailyQuota],
+      ["7 days", 7 * 24 * 3600, st.weeklyQuotaRemainingPercent, st.weeklyQuotaResetAtUnix, info.hideWeeklyQuota],
+    ]) {
+      const at = num(reset);
+      if (hide || ((left === undefined || left === null) && !(quota && at > 0))) continue;
+      windows.push({
+        name,
+        used: Math.min(100, Math.max(0, 100 - num(left))),
+        span,
+        ...(at > 0 ? { resetsAt: at } : {}),
+      });
+    }
+    const overageMicros = num(st.overageBalanceMicros);
+    if (overageMicros > 0) {
+      const dollars = (overageMicros / 1e6).toFixed(2);
+      windows.push({ name: "Balance", display: `$${dollars}`, aside: true });
+    }
+    const out = { windows, signIn: "renewed" };
+    if (st.planEnd) out.until = st.planEnd;
+    const plan = tierName(status.teamsTier || info.teamsTier) || info.planName || "";
+    if (plan) out.plan = plan;
+    return out;
+  } catch (error) {
+    return {
+      error: error instanceof Error ? error.message : String(error),
+      windows: [],
+      signIn: "kept",
+    };
+  }
 }

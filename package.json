@@ -1,14 +1,20 @@
 {
   "name": "magpie-devin-cloud",
-  "version": "0.2.0",
-  "description": "Magpie 的 Devin Cloud 模型 Provider 插件：通过 Devin Cloud ACP WebSocket 接入，支持浏览器 OAuth 登录",
+  "version": "0.5.3",
+  "description": "Magpie provider for Devin Cloud over ACP with native image input, dynamic models, zero-truncation chunked delivery, session reuse & queuing, heartbeats, and API-grade tool bridging",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
+  "scripts": {
+    "test": "node --test"
+  },
   "files": [
     "index.mjs",
     "cloud-client.mjs",
+    "native-mcp.mjs",
+    "prompt-filter.mjs",
     "devin-oauth.mjs",
+    "tool-bridge.mjs",
     "LICENSE",
     "README.md"
   ],
