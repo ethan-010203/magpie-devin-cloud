@@ -8,6 +8,7 @@ import {
   DevinCloudClient,
   classifyErrorStatus,
   isPlainWorkerCandidate,
+  resolveAcpLocale,
   resolveCloudModel,
 } from "../cloud-client.mjs";
 import { classicFetch } from "../index.mjs";
@@ -631,6 +632,25 @@ test("DevinCloudClient reuses plain 0-tool sessions by append-only prefix hash (
   assert.equal(sentPrompts[1].includes("Action 2: Bash npm test"), true);
   assert.equal(sentPrompts[1].includes("NEW INDEPENDENT EVALUATION"), true);
   client.close();
+});
+
+test("resolveAcpLocale respects explicit env, LANG, and macOS AppleLanguages", () => {
+  assert.equal(
+    resolveAcpLocale({ env: { MAGPIE_DEVIN_CLOUD_LOCALE: "zh-CN", LANG: "en_US.UTF-8" }, platform: "linux" }),
+    "zh-CN",
+  );
+  assert.equal(
+    resolveAcpLocale({ env: { LANG: "zh_CN.UTF-8" }, platform: "linux" }),
+    "zh-CN",
+  );
+  assert.equal(
+    resolveAcpLocale({
+      env: { LANG: "C.UTF-8" },
+      platform: "darwin",
+      readDarwinLanguages: () => '(\n    "zh-Hans-CN",\n    "en-US"\n)\n',
+    }),
+    "zh-CN",
+  );
 });
 
 test("compileFullPrompt includes custom randomized tool tags consistently", () => {

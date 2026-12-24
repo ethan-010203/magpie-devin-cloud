@@ -16,6 +16,7 @@
 //   - dynamic model catalog discovery from session/new configOptions
 //   - per-session randomized tool-call tags & native MCP-over-ACP readiness
 
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -326,7 +327,69 @@ function textFromContent(content) {
   return "";
 }
 
-function initializeCapabilities(locale = "en-US") {
+let cachedSystemLocale = null;
+
+function normalizeLocaleTag(raw) {
+  const cleaned = String(raw || "").trim().split(".")[0].split("@")[0].replace(/_/g, "-");
+  if (!cleaned || /^(c|posix)$/i.test(cleaned)) return "";
+  if (/^zh-hans-cn$/i.test(cleaned)) return "zh-CN";
+  if (/^zh-hant-tw$/i.test(cleaned)) return "zh-TW";
+  if (/^zh-hant-hk$/i.test(cleaned)) return "zh-HK";
+  if (/^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(cleaned)) return cleaned;
+  return "";
+}
+
+export function resolveAcpLocale({
+  env = process.env,
+  platform = process.platform,
+  readDarwinLanguages = null,
+} = {}) {
+  const explicit = normalizeLocaleTag(env?.MAGPIE_DEVIN_CLOUD_LOCALE);
+  if (explicit) return explicit;
+
+  for (const key of ["LC_ALL", "LC_MESSAGES", "LANG"]) {
+    const tag = normalizeLocaleTag(env?.[key]);
+    if (tag) return tag;
+  }
+
+  if (platform === "darwin") {
+    try {
+      const raw = typeof readDarwinLanguages === "function"
+        ? readDarwinLanguages()
+        : execFileSync("defaults", ["read", "-g", "AppleLanguages"], {
+            encoding: "utf8",
+            timeout: 1500,
+            stdio: ["ignore", "pipe", "ignore"],
+          });
+      const match = String(raw || "").match(/"([^"]+)"/);
+      const tag = normalizeLocaleTag(match?.[1]);
+      if (tag) return tag;
+    } catch {
+      // Fall through to Intl detection.
+    }
+  }
+
+  try {
+    const intlLocale = normalizeLocaleTag(Intl.DateTimeFormat().resolvedOptions().locale);
+    if (intlLocale) return intlLocale;
+  } catch {
+    // Fall through to en-US.
+  }
+
+  return "en-US";
+}
+
+function defaultAcpLocale() {
+  if (process.env.MAGPIE_DEVIN_CLOUD_LOCALE) {
+    return resolveAcpLocale();
+  }
+  if (!cachedSystemLocale) {
+    cachedSystemLocale = resolveAcpLocale();
+  }
+  return cachedSystemLocale;
+}
+
+function initializeCapabilities(locale = defaultAcpLocale()) {
   return {
     _meta: {
       "cognition.ai/locale": locale,
