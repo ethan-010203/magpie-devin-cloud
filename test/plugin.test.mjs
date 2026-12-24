@@ -653,6 +653,92 @@ test("resolveAcpLocale respects explicit env, LANG, and macOS AppleLanguages", (
   );
 });
 
+test("DevinCloudClient does not swallow -32001 RPC error behind early idle/refusal and auto-heals via sleep", async () => {
+  const client = new DevinCloudClient({
+    token: "dummy",
+    orgId: "org-dummy",
+    sessionStorePath: null,
+  });
+
+  // 1) Verify _promptOnSession rejects with the real -32001 RPC error even if
+  //    state_update: idle (refusal) arrives BEFORE the JSON-RPC error frame!
+  let sentRpcId = 0;
+  client.ws = {
+    readyState: 1,
+    send(raw) {
+      const msg = JSON.parse(raw);
+      if (msg.method === "session/prompt") {
+        sentRpcId = msg.id;
+        // Simulate exact Devin Cloud ordering: running -> idle(refusal) -> RPC error -32001
+        queueMicrotask(() => {
+          client._onMessage(client.ws, {
+            data: JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: { sessionId: "sess_cap", update: { sessionUpdate: "state_update", state: "running" } },
+            }),
+          });
+          client._onMessage(client.ws, {
+            data: JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: { sessionId: "sess_cap", update: { sessionUpdate: "state_update", state: "idle", stopReason: "refusal" } },
+            }),
+          });
+          setTimeout(() => {
+            client._onMessage(client.ws, {
+              data: JSON.stringify({
+                jsonrpc: "2.0",
+                id: sentRpcId,
+                error: { code: -32001, message: "You exceeded your concurrent session limit of 10" },
+              }),
+            });
+          }, 10);
+        });
+      }
+    },
+  };
+  await assert.rejects(
+    () => client._promptOnSession({ sessionId: "sess_cap", promptText: "hi", timeoutMs: 5000 }),
+    (err) => err.code === -32001 && err.httpStatus === 429,
+  );
+
+  // 2) Verify chatBridged auto-frees concurrent sessions on -32001 and succeeds on retry
+  let attempt = 0;
+  let freedCalled = 0;
+  client.connect = async () => {};
+  client.createSession = async () => ({
+    sessionId: `heal_${attempt + 1}`,
+    configOptions: [{ configId: "devin_version", options: [{ value: "devin-opus-5-6-fast" }] }],
+  });
+  client.setSessionModel = async () => {};
+  client.archiveSession = async () => {};
+  client._freeConcurrentSessions = async () => {
+    freedCalled += 1;
+    return ["old_1", "old_2"];
+  };
+  client._sendChunkedPrompt = async ({ onText }) => {
+    attempt += 1;
+    if (attempt === 1) {
+      const err = new Error("Devin Cloud session/prompt: You exceeded your concurrent session limit of 10");
+      err.code = -32001;
+      err.httpStatus = 429;
+      throw err;
+    }
+    onText?.("HEALED_OK");
+    return { text: "HEALED_OK", thought: "", stopReason: "end_turn", messageIds: new Set(["m1"]) };
+  };
+
+  const res = await client.chatBridged({
+    model: resolveCloudModel("claude-opus-5.6-fast"),
+    canonical: { system: "", messages: [{ role: "user", text: "hi", images: [] }], tools: [], toolChoice: { mode: "auto", name: null }, sessionHint: "" },
+  });
+  assert.equal(freedCalled, 1);
+  assert.equal(attempt, 2);
+  assert.equal(res.text, "HEALED_OK");
+  client.close();
+});
+
 test("compileFullPrompt includes custom randomized tool tags consistently", () => {
   const tag = createToolTagPair();
   const compiled = compileFullPrompt(

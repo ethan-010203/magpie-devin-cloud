@@ -10,7 +10,7 @@ Magpie 的 **Devin Cloud** 模型 Provider 插件：通过 Devin Cloud 的 ACP W
 - **大上下文零截断分片投递**：针对 Devin Cloud 单消息 60 KB 中间截断墙与续轮 30,000 字符上限（`-32003`），自动按 UTF-8 字节与字符双上限及段落结构边界在同一云端会话中安全分段投递，并在工具数较大时自动精简冗余说明，避免大文件读取与长上下文截断。
 - **原生多模态与文档输入**：将 OpenAI / Anthropic / AI SDK 中的内联图片转为 ACP 原生 `image` 块发送，并自动提取 Anthropic `document` 文本附件块。
 - **浏览器 OAuth（PKCE）与 Magpie 额度卡片**：支持一键浏览器登录（本地回调带 CSP / `no-store` / `GET` 限制），支持回退复用社区 `devin` 登录或 API Key / 环境变量，并接入 `magpie quota devin-cloud` 展示套餐窗口与余额。
-- **会话持久化续接、轻量 Worker 与并发排队**：同一对话自动复用云端会话（默认 16 槽位 / 30 分钟 TTL），仅以 `sessionId` 与 SHA-256 哈希落盘持久化（零明文、零凭据），断线重连或 Magpie 重启后无缝直续原云端上下文免冷重放；0 工具单轮短请求（标题生成、分类器等）自动复用常驻轻量 Worker 会话，显著提速并减少新建会话频率；支持增量工具同步、并发首轮建会话去重与同会话排队。
+- **会话持久化续接、轻量 Worker 与并发排队**：同一对话自动复用云端会话（默认 6 槽位 / 30 分钟 TTL，低于 Devin Free 10 并发会话硬上限，遇 `-32001` 槽位满自动休眠最旧空闲会话并无感重试），仅以 `sessionId` 与 SHA-256 哈希落盘持久化（零明文、零凭据），断线重连或 Magpie 重启后无缝直续原云端上下文免冷重放；0 工具单轮短请求（标题生成、分类器等）自动复用常驻轻量 Worker 会话，显著提速并减少新建会话频率；支持增量工具同步、并发首轮建会话去重与同会话排队。
 - **长连接高可用与强韧工具桥接**：建连指数退避重试、WebSocket 心跳保活（Bun `_cognition.ai/session/heartbeat` + Node `ws.ping()`）、SSE 流式保活心跳；每会话随机化工具调用标签防代码块自引用误触，内置宽松 JSON 容错修复与 `tool_choice: required` 漏调补救。
 - **原生优先，兼容回退**：优先探测 Devin Cloud 原生 MCP-over-ACP 能力；服务端未声明该能力时，自动使用结构化工具桥接，将工具调用转回本地 Agent 执行。
 
@@ -94,7 +94,7 @@ magpie quota devin-cloud
 - `MAGPIE_DEVIN_CLOUD_PERSIST_SESSIONS=0`：关闭会话池本机磁盘持久化（默认开启，仅保存 `sessionId` 与 SHA-256 哈希，不保存明文内容或 Token）；`MAGPIE_DEVIN_CLOUD_SESSION_FILE` 可自定义缓存文件路径。
 - `MAGPIE_DEVIN_CLOUD_REUSE_PLAIN_WORKER=0`：关闭 0 工具单轮短请求的轻量 Worker 会话复用。
 - `MAGPIE_DEVIN_CLOUD_SESSION_TTL_MS`：空闲会话保留时间（默认 `1800000` / 30 分钟）。
-- `MAGPIE_DEVIN_CLOUD_MAX_SESSIONS`：最大并发会话池槽位数（默认 `16`）。
+- `MAGPIE_DEVIN_CLOUD_MAX_SESSIONS`：最大并发会话池槽位数（默认 `6`，安全低于 Devin 10 并发上限）。
 - `MAGPIE_DEVIN_CLOUD_TIMEOUT_MS`：连续无 ACP 活动看门狗超时（默认 `900000` / 15 分钟，每次事件重置，`0` 表示关闭）。
 - `MAGPIE_DEVIN_CLOUD_ARCHIVE=0`：关闭临时会话自动归档（用于调试）。
 - `MAGPIE_DEVIN_CLOUD_LOCALE`：覆盖发给 Devin Cloud 的 ACP `cognition.ai/locale`（默认自动跟随本机系统语言，如 `zh-CN`）。

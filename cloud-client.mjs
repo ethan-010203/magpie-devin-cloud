@@ -261,9 +261,9 @@ function sessionTtlMs() {
 
 function maxPooledSessions() {
   const v = Number(process.env.MAGPIE_DEVIN_CLOUD_MAX_SESSIONS);
-  // Default 16 so background subagents / classifier calls do not evict the
-  // main interactive conversation from the session pool.
-  return Number.isFinite(v) && v >= 1 ? Math.floor(v) : 16;
+  // Default 6 (safely below Devin Free's 10 concurrent running session cap so
+  // multiple agents or Devin web sessions never collide with -32001).
+  return Number.isFinite(v) && v >= 1 ? Math.floor(v) : 6;
 }
 
 // Reads a Devin sign-in stored by Magpie (this plugin's `devin-cloud`
@@ -409,7 +409,10 @@ export function classifyErrorStatus(error) {
   if (/unauthorized|unauthenticated|sign in|401|invalid token|expired|forbidden|403/.test(msg)) {
     return 401;
   }
-  if (/rate limit|too many requests|429|quota|insufficient|credit|balance|limit exceeded/.test(msg)) {
+  if (
+    code === -32001 ||
+    /rate limit|too many requests|429|quota|insufficient|credit|balance|limit exceeded|concurrent session limit/.test(msg)
+  ) {
     return 429;
   }
   if (/timed out|timeout/.test(msg)) {
@@ -425,6 +428,12 @@ function isMessageTooLongError(error) {
   if (error?.code === -32003) return true;
   const msg = String(error?.message || "").toLowerCase();
   return msg.includes("message is too long") || msg.includes("less than 30000 characters");
+}
+
+export function isConcurrentSessionLimitError(error) {
+  if (error?.code === -32001) return true;
+  const msg = String(error?.message || "").toLowerCase();
+  return msg.includes("concurrent session limit") || msg.includes("putting some devins to sleep");
 }
 
 function looksLikeBridgeRefusal(text, hasTools) {
@@ -1157,12 +1166,75 @@ export class DevinCloudClient {
     return this._rpc("session/cancel", { sessionId }, 5000).catch(() => undefined);
   }
 
-  archiveSession(sessionId) {
+  sleepSession(sessionId) {
+    return this._rpc("_cognition.ai/session/sleep", { sessionId }, 10000);
+  }
+
+  async archiveSession(sessionId) {
+    // Sleep first so Devin Cloud immediately releases the concurrent VM slot,
+    // then archive so temporary API sessions do not clutter the Devin sidebar.
+    await this.sleepSession(sessionId).catch(() => undefined);
     return this._rpc(
       "_cognition.ai/sessions/bulkArchive",
       { session_ids: [sessionId], archive: true },
       10000,
     );
+  }
+
+  async _freeConcurrentSessions(excludeSessionId = "", targetCount = 2) {
+    const freed = [];
+    const excluded = new Set([excludeSessionId, ...this.turns.keys()].filter(Boolean));
+
+    // 1) Evict and sleep the oldest idle sessions from our own pool first.
+    const idleLocal = [...this.sessions.entries()]
+      .filter(([, entry]) => !entry.busy && !entry.nativeTurn && entry.sessionId && !excluded.has(entry.sessionId))
+      .sort((a, b) => (a[1].lastUsedAt || 0) - (b[1].lastUsedAt || 0));
+
+    for (const [key, entry] of idleLocal) {
+      if (freed.length >= targetCount) break;
+      this.sessions.delete(key);
+      excluded.add(entry.sessionId);
+      await this.sleepSession(entry.sessionId).catch(() => undefined);
+      if (process.env.MAGPIE_DEVIN_CLOUD_ARCHIVE !== "0") {
+        void this._rpc(
+          "_cognition.ai/sessions/bulkArchive",
+          { session_ids: [entry.sessionId], archive: true },
+          10000,
+        ).catch(() => undefined);
+      }
+      freed.push(entry.sessionId);
+    }
+    if (freed.length > 0) this._savePersistedSessions();
+    if (freed.length >= targetCount) return freed;
+
+    // 2) If slots are still held by older/external sessions on this account,
+    //    query `session/list` and non-destructively put the oldest idle running
+    //    sessions to sleep (preserving their history while freeing VM slots).
+    try {
+      const listed = await this._rpc("session/list", {}, 10000);
+      const remoteRunning = (listed?.sessions || [])
+        .filter((s) => {
+          const sid = String(s?.sessionId || "");
+          if (!sid || excluded.has(sid)) return false;
+          const status = String(s?._meta?.["cognition.ai/sessionStatus"] || "").toLowerCase();
+          return status === "running";
+        })
+        .sort((a, b) => {
+          const ta = Date.parse(a?._meta?.["cognition.ai/sortUpdatedAt"] || a?.updatedAt || 0) || 0;
+          const tb = Date.parse(b?._meta?.["cognition.ai/sortUpdatedAt"] || b?.updatedAt || 0) || 0;
+          return ta - tb;
+        });
+
+      for (const s of remoteRunning) {
+        if (freed.length >= targetCount) break;
+        const sid = String(s.sessionId);
+        await this.sleepSession(sid).catch(() => undefined);
+        freed.push(sid);
+      }
+    } catch {
+      // Best-effort remote cleanup; if it fails the original error will surface.
+    }
+    return freed;
   }
 
   async createSession(timeoutMs = 60000, { mcpServers = [] } = {}) {
@@ -1313,6 +1385,7 @@ export class DevinCloudClient {
       let initialResolved = false;
       let nativePaused = false;
       let promptAccepted = false;
+      let pendingIdleStopReason = null;
       let started = false;
       let gotMessage = false;
       let allText = "";
@@ -1556,8 +1629,19 @@ export class DevinCloudClient {
           }
           if (kind === "state_update") {
             if (update.state === "idle") {
-              if (gotMessage || (started && Boolean(update.stopReason))) {
+              if (gotMessage) {
                 finish(update.stopReason);
+              } else if (started && Boolean(update.stopReason)) {
+                // When Devin rejects `session/prompt` (e.g. -32001 concurrent
+                // session limit), it emits `state_update: idle (refusal)` right
+                // BEFORE the JSON-RPC error response arrives. Wait until the
+                // `session/prompt` RPC settles before concluding an empty turn
+                // so real RPC errors are never swallowed!
+                if (promptAccepted) {
+                  finish(update.stopReason);
+                } else {
+                  pendingIdleStopReason = update.stopReason;
+                }
               }
               return;
             }
@@ -1603,6 +1687,14 @@ export class DevinCloudClient {
         .then((result) => {
           promptAccepted = true;
           armActivityTimer();
+          if (!settled && pendingIdleStopReason !== null) {
+            const reason = pendingIdleStopReason;
+            pendingIdleStopReason = null;
+            setTimeout(() => {
+              if (!settled) finish(reason);
+            }, 100);
+            return;
+          }
           if (!settled && result && typeof result.stopReason === "string") {
             setTimeout(() => {
               if (!settled) finish(result.stopReason);
@@ -2323,15 +2415,20 @@ export class DevinCloudClient {
       return await runAttempt(true);
     } catch (error) {
       // Transparently recover once before any bytes were streamed to the caller:
-      //  1) reused session expired / hit -32003 follow-up char limit
-      //  2) transient WebSocket drop (e.g. code 1011 keepalive ping timeout)
+      //  1) concurrent session limit (-32001): sleep oldest idle sessions & retry
+      //  2) reused session expired / hit -32003 follow-up char limit
+      //  3) transient WebSocket drop (e.g. code 1011 keepalive ping timeout)
+      const hitConcurrencyCap = isConcurrentSessionLimitError(error);
       const canRetry =
         !error?._emittedAnything &&
         !signal?.aborted &&
-        (error?._wasReused || isTransientSocketError(error) || isMessageTooLongError(error));
+        (hitConcurrencyCap || error?._wasReused || isTransientSocketError(error) || isMessageTooLongError(error));
       if (canRetry) {
         if (trace) trace.layer3_acp.retriedAfterError = String(error?.message || error);
         await this.connect();
+        if (hitConcurrencyCap) {
+          await this._freeConcurrentSessions("", 2);
+        }
         return await runAttempt(false);
       }
       throw error;
