@@ -17,6 +17,21 @@ import {
 export const TOOL_CALL_OPEN = "<magpie_tool_call>";
 export const TOOL_CALL_CLOSE = "</magpie_tool_call>";
 
+export function createToolTagPair() {
+  const suffix = crypto.randomBytes(3).toString("hex");
+  return {
+    open: `<magpie_tool_call_${suffix}>`,
+    close: `</magpie_tool_call_${suffix}>`,
+  };
+}
+
+function normalizeToolTagPair(toolTag) {
+  if (toolTag && typeof toolTag.open === "string" && toolTag.open && typeof toolTag.close === "string" && toolTag.close) {
+    return { open: toolTag.open, close: toolTag.close };
+  }
+  return { open: TOOL_CALL_OPEN, close: TOOL_CALL_CLOSE };
+}
+
 // Devin Cloud ACP limits (empirically verified):
 //  1) Follow-up `session/prompt` calls (Turn 2+) fail with code -32003 at
 //     >= 30,000 characters.
@@ -422,6 +437,37 @@ export function normalizeOpenAIRequest(chat, sessionHint = "") {
   };
 }
 
+const MAX_INLINE_DOCUMENT_BYTES = 256 * 1024;
+
+function extractAnthropicDocumentText(block) {
+  const title = String(block?.title || block?.name || "").trim();
+  const source = block?.source;
+  if (!source || typeof source !== "object") {
+    return `[attached document omitted${title ? `: ${title}` : ""}]`;
+  }
+  const mediaType = String(source.media_type || source.mediaType || "").toLowerCase().split(";")[0].trim();
+  const label = title || mediaType || "document";
+  if (source.type === "text" && typeof source.data === "string") {
+    const text = source.data.slice(0, MAX_INLINE_DOCUMENT_BYTES);
+    return `[attached document: ${label}]\n${text}\n[/attached document]`;
+  }
+  if (
+    source.type === "base64" &&
+    typeof source.data === "string" &&
+    (mediaType.startsWith("text/") || mediaType === "application/json" || mediaType === "application/xml")
+  ) {
+    try {
+      const buf = Buffer.from(source.data.replace(/\s+/g, ""), "base64");
+      if (buf.length > 0 && buf.length <= MAX_INLINE_DOCUMENT_BYTES) {
+        return `[attached document: ${label}]\n${buf.toString("utf8")}\n[/attached document]`;
+      }
+    } catch {
+      // Fall through to omitted placeholder.
+    }
+  }
+  return `[attached document omitted: ${label}]`;
+}
+
 function extractAnthropicToolResult(content) {
   const images = [];
   if (typeof content === "string") return { text: content, images };
@@ -441,6 +487,8 @@ function extractAnthropicToolResult(content) {
       }
     } else if (b.type === "image") {
       parts.push("[image omitted]");
+    } else if (b.type === "document") {
+      parts.push(extractAnthropicDocumentText(b));
     } else if (typeof b.text === "string") {
       parts.push(b.text);
     } else {
@@ -516,6 +564,8 @@ export function normalizeAnthropicRequest(chat, sessionHint = "") {
           }
         } else if (block.type === "image") {
           userTexts.push("[image omitted]");
+        } else if (block.type === "document") {
+          userTexts.push(extractAnthropicDocumentText(block));
         }
       }
       if (userTexts.length > 0 || userImages.length > 0) {
@@ -809,14 +859,34 @@ export function findLastAssistantMatchIndex(messages, lastAssistant) {
   return -1;
 }
 
+function normalizeAssistantTextForHash(value) {
+  return String(value || "").replace(/\s+/g, " ").trim();
+}
+
+export function buildLastAssistantSummary(text, toolCalls = []) {
+  const calls = Array.isArray(toolCalls) ? toolCalls : [];
+  return {
+    hasToolCalls: calls.length > 0,
+    toolCallIds: calls.map((c) => String(c.id || "")).filter(Boolean),
+    toolCallSigHashes: calls.map((c) => sha256(`${c.name}|${c.argumentsJson || "{}"}`)),
+    textHash: sha256(normalizeAssistantTextForHash(text)),
+  };
+}
+
 export function matchesLastAssistant(msg, lastAssistant) {
   if (!msg || msg.role !== "assistant" || !lastAssistant) return false;
   const expectedIds = lastAssistant.toolCallIds || [];
   const expectedSigs = lastAssistant.toolCallSigs || [];
+  const expectedSigHashes = lastAssistant.toolCallSigHashes || [];
   const actualCalls = msg.toolCalls || [];
   const actualIds = actualCalls.map((c) => c.id).filter(Boolean);
+  const expectsTools =
+    Boolean(lastAssistant.hasToolCalls) ||
+    expectedIds.length > 0 ||
+    expectedSigs.length > 0 ||
+    expectedSigHashes.length > 0;
 
-  if (expectedIds.length > 0 || expectedSigs.length > 0) {
+  if (expectsTools) {
     // Primary match: exact tool call IDs
     if (expectedIds.length > 0 && actualIds.length === expectedIds.length) {
       let idMatch = true;
@@ -828,8 +898,19 @@ export function matchesLastAssistant(msg, lastAssistant) {
       }
       if (idMatch) return true;
     }
-    // Fallback match: identical tool name + arguments sequence (survives
-    // gateway ID remapping between Anthropic <-> OpenAI).
+    // Fallback match (hash-based, privacy-safe for disk-persisted sessions)
+    if (expectedSigHashes.length > 0 && actualCalls.length === expectedSigHashes.length) {
+      let sigHashMatch = true;
+      for (let i = 0; i < expectedSigHashes.length; i++) {
+        const sigHash = sha256(`${actualCalls[i].name}|${actualCalls[i].argumentsJson || "{}"}`);
+        if (sigHash !== expectedSigHashes[i]) {
+          sigHashMatch = false;
+          break;
+        }
+      }
+      if (sigHashMatch) return true;
+    }
+    // Legacy fallback match: raw tool name + arguments sequence
     if (expectedSigs.length > 0 && actualCalls.length === expectedSigs.length) {
       let sigMatch = true;
       for (let i = 0; i < expectedSigs.length; i++) {
@@ -844,9 +925,12 @@ export function matchesLastAssistant(msg, lastAssistant) {
     return false;
   }
 
-  // Text-only assistant turn: compare normalized whitespace.
-  const norm = (s) => String(s || "").replace(/\s+/g, " ").trim();
-  return norm(msg.text) === norm(lastAssistant.text);
+  // Text-only assistant turn: compare normalized whitespace (hash-first for persisted entries).
+  const actualNorm = normalizeAssistantTextForHash(msg.text);
+  if (lastAssistant.textHash) {
+    return sha256(actualNorm) === lastAssistant.textHash;
+  }
+  return actualNorm === normalizeAssistantTextForHash(lastAssistant.text);
 }
 
 function formatToolsCatalog(tools) {
@@ -901,8 +985,26 @@ function takeSafePrefix(text, startIdx, maxChars, maxBytes) {
     }
   }
 
-  // If we are not at the end of the string, prefer a clean paragraph or line break.
+  // If we are not at the end of the string, prefer structural section markers,
+  // then paragraph breaks, then line breaks so the latest [User] prompt stays
+  // cleanly aligned inside the final chunk whenever possible.
   if (end < text.length) {
+    const minSectionBreak = startIdx + Math.floor((end - startIdx) * 0.45);
+    let bestSectionBreak = -1;
+    for (const marker of [
+      "\n\n[User]\n",
+      "\n\n[Assistant]\n",
+      "\n\n<magpie_tool_result",
+      "\n\n[Available Functions]\n",
+      "\n\n[Assistant Turn]\n",
+    ]) {
+      const idx = text.lastIndexOf(marker, end);
+      if (idx >= minSectionBreak && idx + 2 > bestSectionBreak) {
+        bestSectionBreak = idx + 2;
+      }
+    }
+    if (bestSectionBreak > startIdx) return bestSectionBreak;
+
     const minBreak = startIdx + Math.floor((end - startIdx) * 0.65);
     const paraBreak = text.lastIndexOf("\n\n", end);
     if (paraBreak >= minBreak) return paraBreak + 2;
@@ -958,7 +1060,7 @@ export function splitPromptIntoChunks(
     const num = idx + 1;
     if (num < total) {
       return (
-        `(Continued input, segment ${num} of ${total} — please reply "ok" and wait for segment ${total} of ${total} before responding.)\n\n` +
+        `(Continued input, segment ${num} of ${total} — store silently and reply ONLY "ok"; do not answer or call tools until segment ${total} of ${total} arrives.)\n\n` +
         `${part}`
       );
     }
@@ -969,14 +1071,15 @@ export function splitPromptIntoChunks(
   });
 }
 
-function formatMessageForPrompt(msg, useToolProtocol) {
+function formatMessageForPrompt(msg, useToolProtocol, toolTag = null) {
+  const tags = normalizeToolTagPair(toolTag);
   if (msg.role === "assistant") {
     const parts = [];
     if (msg.text && msg.text.trim()) parts.push(msg.text.trim());
     for (const tc of msg.toolCalls || []) {
       if (useToolProtocol) {
         parts.push(
-          `${TOOL_CALL_OPEN}\n${JSON.stringify({ name: tc.name, arguments: tc.argumentsObj ?? {} })}\n${TOOL_CALL_CLOSE}`,
+          `${tags.open}\n${JSON.stringify({ name: tc.name, arguments: tc.argumentsObj ?? {} })}\n${tags.close}`,
         );
       } else {
         parts.push(`[tool call ${tc.name}] ${tc.argumentsJson || "{}"}`);
@@ -1033,7 +1136,8 @@ export function buildAcpPromptBlocks(promptText, images = []) {
   return blocks;
 }
 
-function buildProtocolHeader(canonical, useToolProtocol, nativeMcp = false) {
+function buildProtocolHeader(canonical, useToolProtocol, nativeMcp = false, toolTag = null) {
+  const tags = normalizeToolTagPair(toolTag);
   if (nativeMcp) {
     return [
       "You are answering a structured function-calling API request.",
@@ -1052,18 +1156,18 @@ function buildProtocolHeader(canonical, useToolProtocol, nativeMcp = false) {
 
   const choiceRule =
     canonical.toolChoice.mode === "tool" && canonical.toolChoice.name
-      ? `For this turn, you must invoke the function "${canonical.toolChoice.name}" using ${TOOL_CALL_OPEN}...${TOOL_CALL_CLOSE}.`
+      ? `For this turn, you must invoke the function "${canonical.toolChoice.name}" using ${tags.open}...${tags.close}.`
       : canonical.toolChoice.mode === "required"
-        ? `For this turn, you must invoke at least one function from [Available Functions] using ${TOOL_CALL_OPEN}...${TOOL_CALL_CLOSE}.`
-        : `When a function from [Available Functions] is needed to inspect, edit, or execute something, emit ${TOOL_CALL_OPEN}...${TOOL_CALL_CLOSE} instead of answering without data; otherwise reply directly in plain text or Markdown.`;
+        ? `For this turn, you must invoke at least one function from [Available Functions] using ${tags.open}...${tags.close}.`
+        : `When a function from [Available Functions] is needed to inspect, edit, or execute something, emit ${tags.open}...${tags.close} instead of answering without data; otherwise reply directly in plain text or Markdown.`;
 
   const exampleName = canonical.tools[0]?.name || "tool_name";
 
   return [
     "You are answering a structured function-calling API request.",
     "Do not run any built-in shell, editor, or workspace tools yourself; all function executions are performed by the API caller.",
-    `To call a function from [Available Functions], emit a strictly valid JSON object inside ${TOOL_CALL_OPEN}...${TOOL_CALL_CLOSE} tags:`,
-    `${TOOL_CALL_OPEN}{"name":"${exampleName}","arguments":{...}}${TOOL_CALL_CLOSE}`,
+    `To call a function from [Available Functions], emit a strictly valid JSON object inside ${tags.open}...${tags.close} tags:`,
+    `${tags.open}{"name":"${exampleName}","arguments":{...}}${tags.close}`,
     "Rules:",
     "- Use exact function names and valid JSON matching each function's parameters schema.",
     "- Emit multiple tag blocks if you need parallel function calls.",
@@ -1073,11 +1177,12 @@ function buildProtocolHeader(canonical, useToolProtocol, nativeMcp = false) {
   ].join("\n");
 }
 
-export function compileFullPrompt(canonical, allowTools = toolsEnabled(), nativeMcp = false) {
+export function compileFullPrompt(canonical, allowTools = toolsEnabled(), nativeMcp = false, toolTag = null) {
+  const tags = normalizeToolTagPair(toolTag);
   const activeTools =
     nativeMcp || (allowTools && canonical.toolChoice.mode !== "none") ? canonical.tools : [];
   const useToolProtocol = !nativeMcp && activeTools.length > 0;
-  const sections = [buildProtocolHeader(canonical, useToolProtocol, nativeMcp)];
+  const sections = [buildProtocolHeader(canonical, useToolProtocol, nativeMcp, tags)];
 
   if (canonical.system) {
     sections.push(`[System Instructions]\n${canonical.system}`);
@@ -1091,14 +1196,14 @@ export function compileFullPrompt(canonical, allowTools = toolsEnabled(), native
   }
 
   for (const msg of canonical.messages) {
-    sections.push(formatMessageForPrompt(msg, useToolProtocol));
+    sections.push(formatMessageForPrompt(msg, useToolProtocol, tags));
   }
 
   if (nativeMcp) {
     // The native MCP turn hint was already appended above.
   } else if (useToolProtocol) {
     sections.push(
-      `[Assistant Turn]\nEmit ${TOOL_CALL_OPEN}{"name":"...","arguments":{...}}${TOOL_CALL_CLOSE} to call function(s) (then stop immediately), or answer directly if ready.`,
+      `[Assistant Turn]\nEmit ${tags.open}{"name":"...","arguments":{...}}${tags.close} to call function(s) (then stop immediately), or answer directly if ready.`,
     );
   } else {
     sections.push(
@@ -1114,6 +1219,7 @@ export function compileFullPrompt(canonical, allowTools = toolsEnabled(), native
     promptBlocks: buildAcpPromptBlocks(promptText, images),
     activeTools,
     useToolProtocol,
+    toolTag: tags,
   };
 }
 
@@ -1123,7 +1229,9 @@ export function compileDeltaPrompt(
   allowTools = toolsEnabled(),
   nativeMcp = false,
   toolDiff = null,
+  toolTag = null,
 ) {
+  const tags = normalizeToolTagPair(toolTag);
   const activeTools =
     nativeMcp || (allowTools && canonical.toolChoice.mode !== "none") ? canonical.tools : [];
   const useToolProtocol = !nativeMcp && activeTools.length > 0;
@@ -1143,7 +1251,7 @@ export function compileDeltaPrompt(
   }
 
   for (const msg of deltaMessages) {
-    sections.push(formatMessageForPrompt(msg, useToolProtocol));
+    sections.push(formatMessageForPrompt(msg, useToolProtocol, tags));
   }
 
   if (nativeMcp) {
@@ -1151,11 +1259,11 @@ export function compileDeltaPrompt(
       "[Assistant Turn]\nUse the declared MCP tools directly when needed, then answer directly after the tool result.",
     );
   } else if (useToolProtocol) {
-    let hint = `Continue as the Assistant. Emit ${TOOL_CALL_OPEN}{"name":"...","arguments":{...}}${TOOL_CALL_CLOSE} if another function call is needed (then stop immediately), or reply directly if done. Do not run workspace tools yourself.`;
+    let hint = `Continue as the Assistant. Emit ${tags.open}{"name":"...","arguments":{...}}${tags.close} if another function call is needed (then stop immediately), or reply directly if done. Do not run workspace tools yourself.`;
     if (canonical.toolChoice.mode === "tool" && canonical.toolChoice.name) {
-      hint = `Invoke function "${canonical.toolChoice.name}" now using ${TOOL_CALL_OPEN}...${TOOL_CALL_CLOSE}.`;
+      hint = `Invoke function "${canonical.toolChoice.name}" now using ${tags.open}...${tags.close}.`;
     } else if (canonical.toolChoice.mode === "required") {
-      hint = `Invoke at least one function from [Available Functions] now using ${TOOL_CALL_OPEN}...${TOOL_CALL_CLOSE}.`;
+      hint = `Invoke at least one function from [Available Functions] now using ${tags.open}...${tags.close}.`;
     }
     sections.push(`[Assistant Turn]\n${hint}`);
   } else {
@@ -1172,6 +1280,7 @@ export function compileDeltaPrompt(
     promptBlocks: buildAcpPromptBlocks(promptText, images),
     activeTools,
     useToolProtocol,
+    toolTag: tags,
   };
 }
 
@@ -1200,6 +1309,63 @@ function resolveAllowedToolName(rawName, allowedNames) {
   return matched;
 }
 
+// Safely repairs two common LLM JSON glitches without altering valid JSON:
+//  1) unescaped literal control chars (\n, \r, \t) inside string literals
+//  2) trailing commas immediately before `}` or `]` outside string literals
+function repairLenientJson(input) {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        out += ch;
+        inString = false;
+        continue;
+      }
+      if (ch === "\n") {
+        out += "\\n";
+        continue;
+      }
+      if (ch === "\r") {
+        out += "\\r";
+        continue;
+      }
+      if (ch === "\t") {
+        out += "\\t";
+        continue;
+      }
+      out += ch;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < input.length && /\s/.test(input[j])) j += 1;
+      if (input[j] === "}" || input[j] === "]") {
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
 function tryParseToolPayload(rawInner, allowedNames) {
   const cleaned = stripCodeFence(rawInner);
   if (!cleaned) return null;
@@ -1207,7 +1373,11 @@ function tryParseToolPayload(rawInner, allowedNames) {
   try {
     parsed = JSON.parse(cleaned);
   } catch {
-    return null;
+    try {
+      parsed = JSON.parse(repairLenientJson(cleaned));
+    } catch {
+      return null;
+    }
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const resolvedName = resolveAllowedToolName(parsed.name || parsed.tool, allowedNames);
@@ -1230,11 +1400,19 @@ function tryParseToolPayload(rawInner, allowedNames) {
 
 /**
  * Incremental parser that separates normal assistant text from
- * `<magpie_tool_call>{...}</magpie_tool_call>` blocks during streaming.
+ * `<magpie_tool_call...>{...}</magpie_tool_call...>` blocks during streaming.
  */
 export class ToolCallStreamParser {
-  constructor({ allowedToolNames = [], onText, onToolCall } = {}) {
+  constructor({
+    allowedToolNames = [],
+    openTag = TOOL_CALL_OPEN,
+    closeTag = TOOL_CALL_CLOSE,
+    onText,
+    onToolCall,
+  } = {}) {
     this.allowedNames = new Set(allowedToolNames);
+    this.openTag = openTag || TOOL_CALL_OPEN;
+    this.closeTag = closeTag || TOOL_CALL_CLOSE;
     this.enabled = this.allowedNames.size > 0;
     this.onText = onText || (() => {});
     this.onToolCall = onToolCall || (() => {});
@@ -1280,19 +1458,19 @@ export class ToolCallStreamParser {
 
     while (this.buffer.length > 0) {
       if (!this.inTag) {
-        const openIdx = this.buffer.indexOf(TOOL_CALL_OPEN);
+        const openIdx = this.buffer.indexOf(this.openTag);
         if (openIdx !== -1) {
           const before = this.buffer.slice(0, openIdx);
           if (before) this._emitText(before);
-          this.buffer = this.buffer.slice(openIdx + TOOL_CALL_OPEN.length);
+          this.buffer = this.buffer.slice(openIdx + this.openTag.length);
           this.inTag = true;
           continue;
         }
-        // Keep a trailing suffix that could still match the start of TOOL_CALL_OPEN.
+        // Keep a trailing suffix that could still match the start of this.openTag.
         let hold = 0;
-        const maxHold = Math.min(this.buffer.length, TOOL_CALL_OPEN.length - 1);
+        const maxHold = Math.min(this.buffer.length, this.openTag.length - 1);
         for (let len = maxHold; len >= 1; len--) {
-          if (TOOL_CALL_OPEN.startsWith(this.buffer.slice(-len))) {
+          if (this.openTag.startsWith(this.buffer.slice(-len))) {
             hold = len;
             break;
           }
@@ -1302,12 +1480,12 @@ export class ToolCallStreamParser {
         this.buffer = hold > 0 ? this.buffer.slice(-hold) : "";
         break;
       } else {
-        const closeIdx = this.buffer.indexOf(TOOL_CALL_CLOSE);
+        const closeIdx = this.buffer.indexOf(this.closeTag);
         if (closeIdx === -1) {
           break;
         }
         const inner = this.buffer.slice(0, closeIdx);
-        this.buffer = this.buffer.slice(closeIdx + TOOL_CALL_CLOSE.length);
+        this.buffer = this.buffer.slice(closeIdx + this.closeTag.length);
         this.inTag = false;
 
         const parsed = tryParseToolPayload(inner, this.allowedNames);
@@ -1316,7 +1494,7 @@ export class ToolCallStreamParser {
           this.swallowLeadingNewline = true;
         } else {
           // Not a valid declared tool call — emit original text untouched.
-          this._emitText(`${TOOL_CALL_OPEN}${inner}${TOOL_CALL_CLOSE}`);
+          this._emitText(`${this.openTag}${inner}${this.closeTag}`);
         }
       }
     }
@@ -1330,7 +1508,7 @@ export class ToolCallStreamParser {
       if (parsed) {
         this._emitTool(parsed);
       } else {
-        this._emitText(`${TOOL_CALL_OPEN}${this.buffer}`);
+        this._emitText(`${this.openTag}${this.buffer}`);
       }
       this.buffer = "";
       this.inTag = false;
@@ -1349,8 +1527,13 @@ export class ToolCallStreamParser {
   }
 }
 
-export function parseToolCallsFromText(text, allowedToolNames = []) {
-  const parser = new ToolCallStreamParser({ allowedToolNames });
+export function parseToolCallsFromText(text, allowedToolNames = [], toolTag = null) {
+  const tags = normalizeToolTagPair(toolTag);
+  const parser = new ToolCallStreamParser({
+    allowedToolNames,
+    openTag: tags.open,
+    closeTag: tags.close,
+  });
   parser.push(String(text || ""));
   return parser.flush();
 }

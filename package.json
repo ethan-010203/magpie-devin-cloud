@@ -1,7 +1,7 @@
 {
   "name": "magpie-devin-cloud",
-  "version": "0.5.3",
-  "description": "Magpie provider for Devin Cloud over ACP with native image input, dynamic models, zero-truncation chunked delivery, session reuse & queuing, heartbeats, and API-grade tool bridging",
+  "version": "0.6.0",
+  "description": "Magpie provider for Devin Cloud over ACP with persisted session resume, reusable plain worker, /messages/count_tokens, native images, dynamic models, zero-truncation chunked delivery, and resilient tool bridging",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",

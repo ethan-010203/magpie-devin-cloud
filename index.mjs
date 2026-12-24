@@ -6,10 +6,11 @@
 //   - accurate model context/output limits & native Anthropic route for Claude
 //   - dynamic model catalog discovery from Devin Cloud configOptions
 //   - native multimodal image input via ACP prompt image blocks
-//   - per-conversation cloud session reuse, incremental tool diffs, and
-//     proactive rollover when follow-ups exceed Devin's 30K-char cap
+//   - per-conversation cloud session reuse, disk persistence across restarts,
+//     reusable plain worker session, incremental tool diffs, and zero-truncation
+//     chunked delivery
 //   - WebSocket session heartbeats & SSE keepalive pings
-//   - structured local tool-call bridging & realistic token usage estimation
+//   - structured local tool-call bridging, /messages/count_tokens & usage estimation
 
 import {
   CLOUD_MODELS,
@@ -27,6 +28,7 @@ import {
   normalizeAiSdkRequest,
   normalizeAnthropicRequest,
   normalizeOpenAIRequest,
+  sha256,
   toolsEnabled,
 } from "./tool-bridge.mjs";
 
@@ -434,7 +436,7 @@ function classicModelInfo(model) {
       toolcall: allowTools,
       input: { text: true, image: allowImage, audio: false, video: false, pdf: false },
       output: { text: true, image: false, audio: false, video: false, pdf: false },
-      interleaved: false,
+      interleaved: Boolean(model.reasoning),
     },
     release_date: "",
     variants: {},
@@ -475,7 +477,11 @@ function errorResponse(status, message, isAnthropic = false) {
   return jsonResponse({ error: { message, type: "devin_cloud_error", code: status } }, status);
 }
 
-async function classicFetch(input, init = {}) {
+function thinkingSignature(text) {
+  return Buffer.from(`dc:${sha256(String(text || "")).slice(0, 24)}`).toString("base64");
+}
+
+export async function classicFetch(input, init = {}) {
   const url =
     typeof input === "string" ? input : input instanceof URL ? input.href : input?.url;
   let pathname = "";
@@ -484,10 +490,11 @@ async function classicFetch(input, init = {}) {
   } catch {
     return errorResponse(400, "invalid request URL");
   }
+  const isAnthropicCountTokens = /\/messages\/count_tokens$/.test(pathname);
   const isAnthropic = /\/messages$/.test(pathname);
   const isOpenAI = /\/chat\/completions$/.test(pathname);
-  if (!isAnthropic && !isOpenAI) {
-    return errorResponse(404, "only chat completions and messages are served", /\/messages\//.test(pathname));
+  if (!isAnthropic && !isOpenAI && !isAnthropicCountTokens) {
+    return errorResponse(404, "only chat completions, messages, and count_tokens are served", /\/messages\//.test(pathname));
   }
 
   let chat;
@@ -508,7 +515,12 @@ async function classicFetch(input, init = {}) {
             : "";
     chat = JSON.parse(text || "{}");
   } catch {
-    return errorResponse(400, "request body is not valid JSON", isAnthropic);
+    return errorResponse(400, "request body is not valid JSON", isAnthropic || isAnthropicCountTokens);
+  }
+
+  if (isAnthropicCountTokens) {
+    const canonical = normalizeAnthropicRequest(chat);
+    return jsonResponse({ input_tokens: estimateCanonicalInputTokens(canonical) });
   }
 
   let model;
@@ -561,7 +573,13 @@ async function classicFetch(input, init = {}) {
       const estOutputTokens = estimateUsageEnabled() ? estimateOutputTokens(result) : 0;
       if (isAnthropic) {
         const content = [];
-        if (result.thought) content.push({ type: "thinking", thinking: result.thought });
+        if (result.thought) {
+          content.push({
+            type: "thinking",
+            thinking: result.thought,
+            signature: thinkingSignature(result.thought),
+          });
+        }
         if (result.text) content.push({ type: "text", text: result.text });
         for (const tc of result.toolCalls) {
           content.push({
@@ -666,9 +684,19 @@ async function classicFetch(input, init = {}) {
       let blockIndex = -1;
       let openAnthropicThinking = false;
       let openAnthropicText = false;
+      let currentThinkingText = "";
       const closeAnthropicThinking = () => {
         if (!openAnthropicThinking) return;
         openAnthropicThinking = false;
+        send("content_block_delta", {
+          type: "content_block_delta",
+          index: blockIndex,
+          delta: {
+            type: "signature_delta",
+            signature: thinkingSignature(currentThinkingText),
+          },
+        });
+        currentThinkingText = "";
         send("content_block_stop", { type: "content_block_stop", index: blockIndex });
       };
       const closeAnthropicText = () => {
@@ -715,12 +743,14 @@ async function classicFetch(input, init = {}) {
               if (!openAnthropicThinking) {
                 blockIndex += 1;
                 openAnthropicThinking = true;
+                currentThinkingText = "";
                 send("content_block_start", {
                   type: "content_block_start",
                   index: blockIndex,
                   content_block: { type: "thinking", thinking: "" },
                 });
               }
+              currentThinkingText += delta;
               send("content_block_delta", {
                 type: "content_block_delta",
                 index: blockIndex,
