@@ -1,0 +1,37 @@
+{
+  "name": "magpie-devin-cloud",
+  "version": "0.2.0",
+  "description": "Magpie 的 Devin Cloud 模型 Provider 插件：通过 Devin Cloud ACP WebSocket 接入，支持浏览器 OAuth 登录",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "cloud-client.mjs",
+    "devin-oauth.mjs",
+    "LICENSE",
+    "README.md"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "devin",
+    "devin-cloud",
+    "provider"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ethan-010203/magpie-devin-cloud.git"
+  },
+  "homepage": "https://github.com/ethan-010203/magpie-devin-cloud#readme",
+  "bugs": {
+    "url": "https://github.com/ethan-010203/magpie-devin-cloud/issues"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "magpie": {
+    "options": {}
+  }
+}
