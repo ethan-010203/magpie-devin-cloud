@@ -1,5 +1,7 @@
 # magpie-devin-cloud
 
+[![LINUX DO](https://img.shields.io/badge/LINUX%20DO-Community-2b6cb0?style=flat-square)](https://linux.do)
+
 Magpie 的 **Devin Cloud** 模型 Provider 插件：通过 Devin Cloud 的 ACP WebSocket，把 Devin Cloud 的模型接入 Magpie 网关，供 Codex、Claude Code、OpenCode、DeepSeek Harness 等由 Magpie 管理的 Agent 使用。
 
 > 非官方社区插件，与 Devin / Cognition / Magpie 官方无隶属或背书关系。使用前请确认你有可用的 Devin 账号、组织以及足够的 Devin Cloud 余额或额度。
@@ -126,3 +128,7 @@ magpie codex devin-cloud/gpt-6.3-astra
 [MIT](./LICENSE)
 
 OAuth 流程参考并改编自 MIT 许可的 `@magpie-community/opencode-devin-auth`。
+
+## 友链
+
+- [LINUX DO](https://linux.do)：本项目认可并感谢 LINUX DO 社区。
