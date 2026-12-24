@@ -221,6 +221,34 @@ function safeJsonStringify(value) {
   }
 }
 
+function sortKeysDeep(value) {
+  if (Array.isArray(value)) return value.map(sortKeysDeep);
+  if (!value || typeof value !== "object") return value;
+  const out = {};
+  for (const k of Object.keys(value).sort()) {
+    if (value[k] !== undefined) out[k] = sortKeysDeep(value[k]);
+  }
+  return out;
+}
+
+function canonicalJsonStringify(value) {
+  return safeJsonStringify(sortKeysDeep(value));
+}
+
+function canonicalToolArgsString(tc) {
+  if (tc?.argumentsObj && typeof tc.argumentsObj === "object") {
+    return canonicalJsonStringify(tc.argumentsObj);
+  }
+  if (typeof tc?.argumentsJson === "string" && tc.argumentsJson.trim()) {
+    try {
+      return canonicalJsonStringify(JSON.parse(tc.argumentsJson));
+    } catch {
+      return tc.argumentsJson;
+    }
+  }
+  return "{}";
+}
+
 // Rough but realistic token estimator (handles ASCII and CJK reasonably well).
 export function estimateTokens(text) {
   const s = String(text || "");
@@ -832,7 +860,7 @@ export function normalizeAiSdkRequest(options, sessionHint = "") {
 
 export function computeMessageHash(msg) {
   if (msg.role === "assistant") {
-    const calls = (msg.toolCalls || []).map((c) => `${c.id}|${c.name}|${c.argumentsJson}`);
+    const calls = (msg.toolCalls || []).map((c) => `${c.id}|${c.name}|${canonicalToolArgsString(c)}`);
     return sha256(`A|${(msg.text || "").trim()}|${calls.join(";")}`);
   }
   if (msg.role === "tool") {
@@ -886,7 +914,10 @@ function compactSchema(node, maxDescChars = 0) {
   if (Array.isArray(node)) return node.map((item) => compactSchema(item, maxDescChars));
   if (!node || typeof node !== "object") return node;
   const out = {};
-  for (const [k, v] of Object.entries(node)) {
+  // Sort keys canonically so Go gateway JSON re-marshaling (alphabetical map
+  // keys) vs JS insertion order never causes false-positive tool diffs!
+  for (const k of Object.keys(node).sort()) {
+    const v = node[k];
     if (
       k === "$schema" ||
       k === "$id" ||
@@ -975,7 +1006,7 @@ export function buildLastAssistantSummary(text, toolCalls = []) {
   return {
     hasToolCalls: calls.length > 0,
     toolCallIds: calls.map((c) => String(c.id || "")).filter(Boolean),
-    toolCallSigHashes: calls.map((c) => sha256(`${c.name}|${c.argumentsJson || "{}"}`)),
+    toolCallSigHashes: calls.map((c) => sha256(`${c.name}|${canonicalToolArgsString(c)}`)),
     textHash: sha256(normalizeAssistantTextForHash(text)),
   };
 }
@@ -1005,11 +1036,11 @@ export function matchesLastAssistant(msg, lastAssistant) {
       }
       if (idMatch) return true;
     }
-    // Fallback match (hash-based, privacy-safe for disk-persisted sessions)
+    // Fallback match (hash-based, privacy-safe & key-order invariant for persisted sessions)
     if (expectedSigHashes.length > 0 && actualCalls.length === expectedSigHashes.length) {
       let sigHashMatch = true;
       for (let i = 0; i < expectedSigHashes.length; i++) {
-        const sigHash = sha256(`${actualCalls[i].name}|${actualCalls[i].argumentsJson || "{}"}`);
+        const sigHash = sha256(`${actualCalls[i].name}|${canonicalToolArgsString(actualCalls[i])}`);
         if (sigHash !== expectedSigHashes[i]) {
           sigHashMatch = false;
           break;

@@ -28,9 +28,11 @@ import {
   TOOL_CALL_CLOSE,
   TOOL_CALL_OPEN,
   ToolCallStreamParser,
+  buildDeclaredToolsMap,
   buildLastAssistantSummary,
   compileFullPrompt,
   createToolTagPair,
+  diffDeclaredTools,
   matchesLastAssistant,
   normalizeAnthropicRequest,
   normalizeOpenAIRequest,
@@ -1000,6 +1002,51 @@ test("v0.7.1 recovers cleanly when a woken/recycled slot returns an empty turn b
   assert.equal(res.sessionId, "fresh_1");
   assert.equal(res.text, "RECOVERED_CLEANLY");
   client.close();
+});
+
+test("v0.7.2 canonical sorted-key hashing makes tool diffs and lastAssistant immune to Go/JS JSON key reordering", () => {
+  const jsOrderTools = [
+    {
+      name: "Read",
+      description: "Read a file",
+      parameters: {
+        type: "object",
+        properties: { file_path: { type: "string", description: "Path" }, offset: { type: "number" } },
+        required: ["file_path"],
+      },
+    },
+  ];
+  const goOrderTools = [
+    {
+      name: "Read",
+      description: "Read a file",
+      parameters: {
+        properties: { offset: { type: "number" }, file_path: { description: "Path", type: "string" } },
+        required: ["file_path"],
+        type: "object",
+      },
+    },
+  ];
+  const prevMap = buildDeclaredToolsMap(jsOrderTools);
+  const diff = diffDeclaredTools(prevMap, goOrderTools);
+  assert.deepEqual(diff.addedOrUpdated, []);
+  assert.deepEqual(diff.removed, []);
+
+  // Also verify matchesLastAssistant survives BOTH ID remapping AND argument key reordering
+  const summary = buildLastAssistantSummary("", [
+    { id: "call_dc_1", name: "Read", argumentsObj: { file_path: "a.txt", offset: 10 }, argumentsJson: '{"file_path":"a.txt","offset":10}' },
+  ]);
+  assert.equal(
+    matchesLastAssistant(
+      {
+        role: "assistant",
+        text: "",
+        toolCalls: [{ id: "toolu_remapped", name: "Read", argumentsObj: { offset: 10, file_path: "a.txt" }, argumentsJson: '{"offset":10,"file_path":"a.txt"}' }],
+      },
+      summary,
+    ),
+    true,
+  );
 });
 
 test("compileFullPrompt includes custom randomized tool tags consistently", () => {
