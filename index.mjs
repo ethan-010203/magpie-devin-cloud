@@ -22,9 +22,12 @@ import {
 } from "./cloud-client.mjs";
 import { browserSignIn, fetchDevinUsage, v2Credential } from "./devin-oauth.mjs";
 import {
+  createTraceContext,
   estimateCanonicalInputTokens,
   estimateOutputTokens,
+  extractSafeHeaderNames,
   extractSessionHint,
+  flushTraceContext,
   normalizeAiSdkRequest,
   normalizeAnthropicRequest,
   normalizeOpenAIRequest,
@@ -520,7 +523,20 @@ export async function classicFetch(input, init = {}) {
 
   if (isAnthropicCountTokens) {
     const canonical = normalizeAnthropicRequest(chat);
-    return jsonResponse({ input_tokens: estimateCanonicalInputTokens(canonical) });
+    const est = estimateCanonicalInputTokens(canonical);
+    const trace = createTraceContext(`cnt_${Date.now().toString(36)}`);
+    if (trace) {
+      trace.layer1_inbound = {
+        endpoint: pathname,
+        model: chat?.model || "",
+        messagesCount: canonical.messages.length,
+        toolsCount: canonical.tools.length,
+        estInputTokens: est,
+      };
+      trace.layer4_outbound = { input_tokens: est };
+      flushTraceContext(trace);
+    }
+    return jsonResponse({ input_tokens: est });
   }
 
   let model;
@@ -560,6 +576,51 @@ export async function classicFetch(input, init = {}) {
     Math.random().toString(36).slice(2, 14) +
     Date.now().toString(36);
 
+  const trace = createTraceContext(requestId);
+  if (trace) {
+    const rawSystemText = isAnthropic
+      ? typeof chat?.system === "string"
+        ? chat.system
+        : Array.isArray(chat?.system)
+          ? chat.system.map((b) => (typeof b === "string" ? b : b?.text || "")).join("\n\n")
+          : ""
+      : (chat?.messages || [])
+          .filter((m) => m?.role === "system" || m?.role === "developer")
+          .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content || "")))
+          .join("\n\n");
+    const rawSystemBytes = Buffer.byteLength(rawSystemText, "utf8");
+    const filteredSystemBytes = Buffer.byteLength(canonical.system || "", "utf8");
+    const rawToolsBytes = Buffer.byteLength(JSON.stringify(chat?.tools || chat?.functions || []), "utf8");
+    const roleCounts = {};
+    let imagesCount = 0;
+    for (const m of canonical.messages) {
+      roleCounts[m.role] = (roleCounts[m.role] || 0) + 1;
+      if (Array.isArray(m.images)) imagesCount += m.images.length;
+    }
+    const lastUser = [...canonical.messages].reverse().find((m) => m.role === "user");
+    trace.layer1_inbound = {
+      endpoint: pathname,
+      requestedModel: chat?.model || "",
+      resolvedModel: model.value,
+      stream,
+      sessionHint,
+      headersPresent: extractSafeHeaderNames(init.headers, input instanceof Request ? input.headers : undefined),
+      rawSystemBytes,
+      filteredSystemBytes,
+      systemSavedBytes: rawSystemBytes - filteredSystemBytes,
+      rawToolsCount: Array.isArray(chat?.tools) ? chat.tools.length : 0,
+      filteredToolsCount: canonical.tools.length,
+      rawToolsBytes,
+      toolNames: canonical.tools.map((t) => t.name),
+      toolChoice: canonical.toolChoice,
+      messagesCount: canonical.messages.length,
+      roleCounts,
+      imagesCount,
+      estInputTokens,
+      lastUserPreview: String(lastUser?.text || "").slice(0, 300),
+    };
+  }
+
   if (!stream) {
     try {
       const result = await client.chatBridged({
@@ -568,9 +629,26 @@ export async function classicFetch(input, init = {}) {
         signal,
         timeoutMs: timeoutMs(),
         archive: archiveEnabled(),
+        trace,
       });
       const hasToolCalls = result.toolCalls.length > 0;
       const estOutputTokens = estimateUsageEnabled() ? estimateOutputTokens(result) : 0;
+      if (trace) {
+        trace.layer4_outbound = {
+          emittedTextChars: (result.text || "").length,
+          emittedThoughtChars: (result.thought || "").length,
+          toolCalls: result.toolCalls.map((tc) => ({
+            name: tc.name,
+            argsBytes: Buffer.byteLength(tc.argumentsJson || "", "utf8"),
+            argsPreview: String(tc.argumentsJson || "").slice(0, 200),
+          })),
+          finishReason: isAnthropic
+            ? anthropicFinish(result.stopReason, hasToolCalls)
+            : openAiFinish(result.stopReason, hasToolCalls),
+          estOutputTokens,
+        };
+        flushTraceContext(trace);
+      }
       if (isAnthropic) {
         const content = [];
         if (result.thought) {
@@ -637,6 +715,10 @@ export async function classicFetch(input, init = {}) {
       });
     } catch (error) {
       const status = classifyErrorStatus(error);
+      if (trace) {
+        trace.layer4_outbound = { error: error?.message || String(error), httpStatus: status };
+        flushTraceContext(trace);
+      }
       return errorResponse(status, error.message || String(error), isAnthropic);
     }
   }
@@ -736,6 +818,7 @@ export async function classicFetch(input, init = {}) {
           signal: abortController.signal,
           timeoutMs: timeoutMs(),
           archive: archiveEnabled(),
+          trace,
           onThought: (delta) => {
             if (!delta) return;
             if (isAnthropic) {
@@ -853,6 +936,22 @@ export async function classicFetch(input, init = {}) {
 
         const hasToolCalls = result.toolCalls.length > 0;
         const estOutputTokens = estimateUsageEnabled() ? estimateOutputTokens(result) : 0;
+        if (trace) {
+          trace.layer4_outbound = {
+            emittedTextChars: (result.text || "").length,
+            emittedThoughtChars: (result.thought || "").length,
+            toolCalls: result.toolCalls.map((tc) => ({
+              name: tc.name,
+              argsBytes: Buffer.byteLength(tc.argumentsJson || "", "utf8"),
+              argsPreview: String(tc.argumentsJson || "").slice(0, 200),
+            })),
+            finishReason: isAnthropic
+              ? anthropicFinish(result.stopReason, hasToolCalls)
+              : openAiFinish(result.stopReason, hasToolCalls),
+            estOutputTokens,
+          };
+          flushTraceContext(trace);
+        }
         if (isAnthropic) {
           closeAnthropicThinking();
           closeAnthropicText();
@@ -891,6 +990,10 @@ export async function classicFetch(input, init = {}) {
       } catch (error) {
         const message = error?.message || String(error);
         const status = classifyErrorStatus(error);
+        if (trace) {
+          trace.layer4_outbound = { error: message, httpStatus: status };
+          flushTraceContext(trace);
+        }
         if (isAnthropic) {
           send("error", {
             type: "error",

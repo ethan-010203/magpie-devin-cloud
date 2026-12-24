@@ -98,6 +98,7 @@ magpie quota devin-cloud
 - `MAGPIE_DEVIN_CLOUD_TIMEOUT_MS`：连续无 ACP 活动看门狗超时（默认 `900000` / 15 分钟，每次事件重置，`0` 表示关闭）。
 - `MAGPIE_DEVIN_CLOUD_ARCHIVE=0`：关闭临时会话自动归档（用于调试）。
 - `MAGPIE_DEVIN_CLOUD_ESTIMATE_USAGE=0`：关闭 Token 用量估算。
+- `MAGPIE_DEVIN_CLOUD_TRACE_DIR`：可选本地诊断开关，设为目录路径后会在该目录写入脱敏的 4 层请求/分片/耗时 Trace JSON（默认关闭，零开销）。
 
 ## 隐私与安全
 

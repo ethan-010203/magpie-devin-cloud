@@ -31,6 +31,7 @@ import {
   computeMessageHashes,
   createToolTagPair,
   diffDeclaredTools,
+  findCommonMessagePrefixLength,
   findLastAssistantMatchIndex,
   firstUserMessageHash,
   sha256,
@@ -506,7 +507,7 @@ export class DevinCloudClient {
         modelValue: String(item.modelValue || ""),
         systemBytes: typeof item.systemBytes === "number" ? item.systemBytes : 0,
         declaredTools,
-        sentPrefixHashes: [],
+        sentPrefixHashes: Array.isArray(item.sentPrefixHashes) ? item.sentPrefixHashes.map(String) : [],
         lastAssistant: item.lastAssistant && typeof item.lastAssistant === "object" ? item.lastAssistant : null,
         toolTag,
         isPlainWorker: Boolean(item.isPlainWorker),
@@ -534,6 +535,7 @@ export class DevinCloudClient {
         modelValue: entry.modelValue || "",
         systemBytes: typeof entry.systemBytes === "number" ? entry.systemBytes : 0,
         declaredTools: entry.declaredTools instanceof Map ? [...entry.declaredTools.entries()] : [],
+        sentPrefixHashes: Array.isArray(entry.sentPrefixHashes) ? entry.sentPrefixHashes.slice(-256) : [],
         lastAssistant: entry.lastAssistant || null,
         toolTag: entry.toolTag || { open: TOOL_CALL_OPEN, close: TOOL_CALL_CLOSE },
         isPlainWorker: Boolean(entry.isPlainWorker),
@@ -1026,6 +1028,15 @@ export class DevinCloudClient {
     if (message.method === "session/request_permission") {
       // Never grant cloud-side VM tool permissions; external local tools run
       // on the caller's machine via the tool-call bridge.
+      const sid = message.params?.sessionId ? String(message.params.sessionId) : "";
+      const activeTurn = sid ? this.turns.get(sid) : null;
+      const toolLabel =
+        message.params?.toolCall?.title ||
+        message.params?.toolCall?.kind ||
+        message.params?.tool?.name ||
+        message.params?.kind ||
+        "unknown";
+      activeTurn?.onPermissionCancelled?.(String(toolLabel));
       this._sendRpcResponse(message.id, { outcome: { outcome: "cancelled" } });
       return;
     }
@@ -1221,6 +1232,7 @@ export class DevinCloudClient {
     onText,
     onThought = null,
     onNativeToolCall = null,
+    onPermissionCancelled = null,
     nativeMcp = false,
     signal,
     timeoutMs,
@@ -1504,6 +1516,13 @@ export class DevinCloudClient {
         setOnNativeToolCall: (callback) => {
           currentOnNativeToolCall = callback;
         },
+        onPermissionCancelled: (toolLabel) => {
+          try {
+            onPermissionCancelled?.(toolLabel);
+          } catch {
+            // ignore trace hook errors
+          }
+        },
         fail,
       });
 
@@ -1545,14 +1564,28 @@ export class DevinCloudClient {
     signal,
     timeoutMs,
     priorMessageIds = null,
+    trace = null,
   }) {
     const chunks = splitPromptIntoChunks(promptText, { isFreshSession });
     const seenIds = priorMessageIds instanceof Set ? priorMessageIds : new Set();
+
+    if (trace) {
+      trace.layer2_compiled = {
+        ...(trace.layer2_compiled || {}),
+        chunkCount: chunks.length,
+        chunkSizes: chunks.map((c) => ({
+          chars: c.length,
+          bytes: Buffer.byteLength(c, "utf8"),
+        })),
+      };
+      trace.layer3_acp.timingsMs.intermediateChunksMs = [];
+    }
 
     // Deliver intermediate chunks (if any) sequentially on the same session so
     // Devin Cloud never middle-truncates (>60KB) or rejects follow-ups (>30K chars).
     // Intermediate ACK replies are swallowed and never emitted to the API caller.
     for (let i = 0; i < chunks.length - 1; i += 1) {
+      const tChunk = Date.now();
       const ackRes = await this._promptOnSession({
         sessionId,
         promptText: chunks[i],
@@ -1560,29 +1593,65 @@ export class DevinCloudClient {
         onText: null,
         onThought: null,
         onNativeToolCall: null,
+        onPermissionCancelled: (label) => trace?.layer3_acp?.permissionRequestsCancelled?.push(`chunk${i + 1}:${label}`),
         nativeMcp: false,
         signal,
         timeoutMs: timeoutMs > 0 ? Math.min(timeoutMs, 120_000) : 120_000,
         priorMessageIds: seenIds.size > 0 ? seenIds : null,
       });
+      if (trace) {
+        trace.layer3_acp.timingsMs.intermediateChunksMs.push({
+          chunk: i + 1,
+          ms: Date.now() - tChunk,
+          ackPreview: String(ackRes?.text || "").slice(0, 120),
+        });
+      }
       if (ackRes?.messageIds) {
         for (const id of ackRes.messageIds) seenIds.add(id);
       }
     }
 
     const finalText = chunks[chunks.length - 1];
+    const tFinal = Date.now();
+    let ttftMs = null;
+    const markFirstToken = () => {
+      if (ttftMs === null) ttftMs = Date.now() - tFinal;
+    };
     const finalRes = await this._promptOnSession({
       sessionId,
       promptText: finalText,
       promptBlocks: buildAcpPromptBlocks(finalText, images),
-      onText,
-      onThought,
+      onText: onText
+        ? (d) => {
+            markFirstToken();
+            onText(d);
+          }
+        : null,
+      onThought: onThought
+        ? (d) => {
+            markFirstToken();
+            onThought(d);
+          }
+        : null,
       onNativeToolCall,
+      onPermissionCancelled: (label) => trace?.layer3_acp?.permissionRequestsCancelled?.push(`final:${label}`),
       nativeMcp,
       signal,
       timeoutMs,
       priorMessageIds: seenIds.size > 0 ? seenIds : null,
     });
+    if (trace) {
+      trace.layer3_acp.timingsMs.finalChunkTtftMs = ttftMs;
+      trace.layer3_acp.timingsMs.finalChunkTotalMs = Date.now() - tFinal;
+      trace.layer3_acp.rawThoughtChars = (finalRes?.thought || "").length;
+      trace.layer3_acp.rawAgentTextChars = (finalRes?.text || "").length;
+      const rawTxt = String(finalRes?.text || "");
+      trace.layer3_acp.rawAgentPreview =
+        rawTxt.length <= 1000
+          ? rawTxt
+          : `${rawTxt.slice(0, 500)}\n...[${rawTxt.length - 1000} chars omitted]...\n${rawTxt.slice(-500)}`;
+      trace.layer3_acp.stopReason = finalRes?.stopReason || "end_turn";
+    }
     if (finalRes?.messageIds) {
       for (const id of finalRes.messageIds) seenIds.add(id);
     }
@@ -1650,9 +1719,12 @@ export class DevinCloudClient {
     allowTools = toolsEnabled(),
     reuseSessions = reuseSessionsEnabled(),
     singleSession = singleSessionEnabled(),
+    trace = null,
   } = {}) {
     const spec = typeof model === "string" ? resolveCloudModel(model) : model;
+    const tConnect = Date.now();
     await this.connect();
+    if (trace) trace.layer3_acp.timingsMs.connectMs = Date.now() - tConnect;
     this._pruneSessions(archive);
 
     const nativeMcp = this.nativeMcpMode() === "acp" && allowTools && canonical.tools.length > 0;
@@ -1669,16 +1741,20 @@ export class DevinCloudClient {
     });
 
     // Key by model + conversation identity + tools-vs-plain mode (NOT exact
-    // tool list hash). This isolates 0-tool side requests (like classifier or
-    // title calls) from the main agent session while keeping the SAME cloud
-    // session alive even when coding agents dynamically load/unload tools.
+    // tool list hash). For plain (0-tool) sessions, also tag by a short hash of
+    // the system prompt prefix so distinct background callers sharing the same
+    // session header (e.g. Claude Desktop auto-mode classifier vs title maker)
+    // never evict each other from the session pool.
+    const plainSysTag = hasTools
+      ? ""
+      : `:${sha256(String(canonical.system || "").slice(0, 512)).slice(0, 8)}`;
     const poolKey = singleSession
       ? `${spec.value}\u0000single`
       : usePlainWorker
         ? `${spec.value}\u0000plain-worker`
         : canonical.sessionHint
-          ? `${spec.value}\u0000hint:${canonical.sessionHint}\u0000${modeTag}`
-          : `${spec.value}\u0000first:${firstUserMessageHash(canonical.messages)}\u0000${modeTag}`;
+          ? `${spec.value}\u0000hint:${canonical.sessionHint}\u0000${modeTag}${plainSysTag}`
+          : `${spec.value}\u0000first:${firstUserMessageHash(canonical.messages)}\u0000${modeTag}${plainSysTag}`;
 
     const waitForInFlightCreate = async () => {
       while (this._creatingSessions.has(poolKey)) {
@@ -1706,6 +1782,10 @@ export class DevinCloudClient {
       let compiled;
       let resumeNative = false;
       let nextDeclaredTools = buildDeclaredToolsMap(hasTools ? canonical.tools : []);
+      let promptMode = "full";
+      let matchStatus = "new";
+      let tracedToolDiff = null;
+      const tQueue = Date.now();
 
       if (allowReuse && reuseSessions) {
         // Keep the check-then-lock critical section synchronous (zero awaits
@@ -1722,6 +1802,7 @@ export class DevinCloudClient {
           }
         }
         const existing = this.sessions.get(poolKey);
+        if (trace) trace.layer3_acp.timingsMs.queueWaitMs = Date.now() - tQueue;
         if (existing) {
           if (existing && nativeMcp && existing.nativeTurn) {
             const pending = existing.nativeTurn.calls || [];
@@ -1756,11 +1837,15 @@ export class DevinCloudClient {
                   full.promptText;
                 entry = existing;
                 reusedSession = true;
+                promptMode = "plain-worker";
+                matchStatus = `plain_worker_turn_${(existing.workerTurns || 0) + 1}`;
                 compiled = {
                   ...full,
                   promptText: resetText,
                   promptBlocks: buildAcpPromptBlocks(resetText, full.images),
                 };
+              } else {
+                matchStatus = "worker_turn_limit";
               }
             } else {
               const currentSystemBytes = Buffer.byteLength(canonical.system || "", "utf8");
@@ -1780,6 +1865,12 @@ export class DevinCloudClient {
                   const toolDiff = hasTools
                     ? diffDeclaredTools(existing.declaredTools, canonical.tools)
                     : null;
+                  tracedToolDiff = toolDiff
+                    ? {
+                        addedOrUpdated: toolDiff.addedOrUpdated.map((t) => t.name),
+                        removed: toolDiff.removed,
+                      }
+                    : null;
                   const candidate = compileDeltaPrompt(
                     canonical,
                     deltaMessages,
@@ -1794,20 +1885,61 @@ export class DevinCloudClient {
                   // losing prior session context or hitting -32003 / 60KB truncation.
                   entry = existing;
                   reusedSession = true;
+                  promptMode = "delta";
+                  matchStatus = `matched_idx_${matchIdx}_of_${canonical.messages.length}`;
                   compiled = candidate;
                 }
-              } else if (singleSession) {
+              } else if (!hasTools && !systemDrifted && Array.isArray(existing.sentPrefixHashes) && existing.sentPrefixHashes.length >= 2) {
+                // Append-only stateless evaluator reuse (e.g. Claude Desktop
+                // auto-mode security classifier): caller sends the same 40KB
+                // system prompt + growing transcript without feeding back the
+                // evaluator's previous verdict. Reuse the cloud session and
+                // send ONLY the newly appended transcript entries as a delta!
+                const commonLen = findCommonMessagePrefixLength(existing.sentPrefixHashes, messageHashes);
+                const overlapRatio = commonLen / existing.sentPrefixHashes.length;
+                if (commonLen >= 2 && commonLen < canonical.messages.length && overlapRatio >= 0.75) {
+                  const deltaMessages = canonical.messages.slice(commonLen);
+                  const candidate = compileDeltaPrompt(
+                    canonical,
+                    deltaMessages,
+                    false,
+                    false,
+                    null,
+                    existing.toolTag,
+                  );
+                  const evalHeader =
+                    "[NEW INDEPENDENT EVALUATION — IGNORE YOUR PREVIOUS REPLY ABOVE. The transcript has appended the following new entries since your last evaluation; respond ONLY for the updated transcript ending below under the same system instructions.]\n\n";
+                  const promptText = evalHeader + candidate.promptText;
+                  entry = existing;
+                  reusedSession = true;
+                  promptMode = "prefix-delta";
+                  matchStatus = `prefix_matched_${commonLen}_of_${existing.sentPrefixHashes.length}`;
+                  compiled = {
+                    ...candidate,
+                    promptText,
+                    promptBlocks: buildAcpPromptBlocks(promptText, candidate.images),
+                  };
+                }
+              }
+
+              if (!reusedSession && singleSession) {
                 const full = compileFullPrompt(canonical, allowTools, nativeMcp, existing.toolTag);
                 const resetText =
                   "[NEW INDEPENDENT CONVERSATION — IGNORE ALL PRIOR MESSAGES IN THIS SESSION]\n\n" +
                   full.promptText;
                 entry = existing;
                 reusedSession = true;
+                promptMode = "single-reset";
+                matchStatus = systemDrifted ? "single_reset_sys_drift" : "single_reset_mismatch";
                 compiled = {
                   ...full,
                   promptText: resetText,
                   promptBlocks: buildAcpPromptBlocks(resetText, full.images),
                 };
+              } else if (!reusedSession) {
+                matchStatus = systemDrifted
+                  ? `evicted_system_drift_${existing.systemBytes}_to_${currentSystemBytes}`
+                  : "evicted_last_assistant_mismatch";
               }
             }
 
@@ -1832,11 +1964,15 @@ export class DevinCloudClient {
           this._creatingSessions.set(poolKey, createGate);
         }
         try {
+          const tCreate = Date.now();
           const created = await this.createSession(60000, { mcpServers });
+          if (trace) trace.layer3_acp.timingsMs.createSessionMs = Date.now() - tCreate;
           const sessionId = created.sessionId;
           if (nativeMcp) this.nativeSessionTools.set(sessionId, canonical.tools);
           try {
+            const tModel = Date.now();
             await this.setSessionModel(sessionId, created.configOptions, spec);
+            if (trace) trace.layer3_acp.timingsMs.setModelMs = Date.now() - tModel;
           } catch (error) {
             if (archive && !this.closedByUser) {
               void this.archiveSession(sessionId).catch(() => undefined);
@@ -1877,6 +2013,22 @@ export class DevinCloudClient {
       entry.lastUsedAt = Date.now();
       let emittedAnything = false;
       let emittedTextOrTool = false;
+
+      if (trace) {
+        trace.layer2_compiled = {
+          poolKey: poolKey.replace(/\u0000/g, "|"),
+          reusedSession,
+          isPlainWorker: Boolean(entry.isPlainWorker),
+          sessionId: entry.sessionId,
+          toolTag: (entry.toolTag || compiled.toolTag)?.open || TOOL_CALL_OPEN,
+          promptMode,
+          matchStatus,
+          toolDiff: tracedToolDiff,
+          compiledPromptChars: (compiled.promptText || "").length,
+          compiledPromptBytes: Buffer.byteLength(compiled.promptText || "", "utf8"),
+          imagesCount: (compiled.images || []).length,
+        };
+      }
 
       const activeToolTag = entry.toolTag || compiled.toolTag || { open: TOOL_CALL_OPEN, close: TOOL_CALL_CLOSE };
       const allowedToolNames = compiled.useToolProtocol
@@ -1954,6 +2106,7 @@ export class DevinCloudClient {
               signal,
               timeoutMs,
               priorMessageIds: entry.seenMessageIds,
+              trace,
             });
 
         if (!resumeNative && nativeMcp && rawResult.nativeToolCalls?.length) {
@@ -1993,6 +2146,7 @@ export class DevinCloudClient {
         // and the model answered with plain prose instead of emitting a tag, send one
         // quick corrective nudge on the same session before falling back to the prose.
         if (mustCallTool && parsed.toolCalls.length === 0 && !emittedTextOrTool && !signal?.aborted) {
+          if (trace) trace.layer3_acp.requiredToolNudged = true;
           if (rawResult.messageIds) {
             for (const id of rawResult.messageIds) entry.seenMessageIds.add(id);
           }
@@ -2052,6 +2206,7 @@ export class DevinCloudClient {
         const poisoned =
           parsed.toolCalls.length === 0 &&
           looksLikeBridgeRefusal(parsed.text, hasTools);
+        if (trace && poisoned) trace.layer3_acp.poisonedDetected = true;
 
         if (!ephemeral && !poisoned) {
           entry.systemBytes = Buffer.byteLength(canonical.system || "", "utf8");
@@ -2112,6 +2267,7 @@ export class DevinCloudClient {
         !signal?.aborted &&
         (error?._wasReused || isTransientSocketError(error) || isMessageTooLongError(error));
       if (canRetry) {
+        if (trace) trace.layer3_acp.retriedAfterError = String(error?.message || error);
         await this.connect();
         return await runAttempt(false);
       }

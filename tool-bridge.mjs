@@ -9,6 +9,9 @@
 // AI SDK tool-call events.
 
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   filterLocalToolDefinitions,
   sanitizeSystemPrompt,
@@ -38,16 +41,18 @@ function normalizeToolTagPair(toolTag) {
 //  2) Devin's `devin-rs` harness silently middle-truncates ANY single user
 //     message exceeding ~59,824 UTF-8 bytes into a `/home/ubuntu/.devin-files`
 //     overflow file that external API callers cannot read.
-// Keep generous safety margins on BOTH UTF-8 bytes and JS characters so every
-// prompt chunk is delivered 100% verbatim with zero middle truncation.
-export const INITIAL_SAFE_BYTES = 50_000;
-export const INITIAL_SAFE_CHARS = 50_000;
-export const FOLLOWUP_SAFE_BYTES = 50_000;
-export const FOLLOWUP_SAFE_CHARS = 26_500;
+// Keep tight, empirically-verified safety margins on BOTH UTF-8 bytes and JS
+// characters (leaving >2.3KB under the 59,824B truncation wall and 800 chars
+// under the 30,000-char -32003 cap) so Turn 1 fits in 1 chunk whenever possible
+// and large follow-ups minimize multi-chunk RTTs with zero truncation.
+export const INITIAL_SAFE_BYTES = 57_500;
+export const INITIAL_SAFE_CHARS = 57_500;
+export const FOLLOWUP_SAFE_BYTES = 57_500;
+export const FOLLOWUP_SAFE_CHARS = 29_200;
 export const FOLLOWUP_SAFE_CHAR_LIMIT = FOLLOWUP_SAFE_CHARS;
 
-const COMPACT_TOOLS_BYTE_THRESHOLD = 18_000;
-const CHUNK_WRAPPER_OVERHEAD_BYTES = 600;
+const COMPACT_TOOLS_BYTE_THRESHOLD = 16_000;
+const CHUNK_WRAPPER_OVERHEAD_BYTES = 240;
 
 const MAX_EMBEDDED_IMAGE_TOTAL_BYTES = 8 * 1024 * 1024; // 8 MiB (server cap ~11 MiB)
 const MAX_EMBEDDED_IMAGES_PER_PROMPT = 8;
@@ -73,6 +78,89 @@ const SUPPORTED_IMAGE_MIME_TYPES = new Set([
   "image/gif",
   "image/webp",
 ]);
+
+let _traceDirCache = { checkedAt: 0, dir: "" };
+
+export function resolveTraceDir() {
+  const envDir = String(process.env.MAGPIE_DEVIN_CLOUD_TRACE_DIR || "").trim();
+  if (envDir) return envDir;
+  const now = Date.now();
+  if (now - _traceDirCache.checkedAt < 2000) return _traceDirCache.dir;
+  let dir = "";
+  try {
+    const cacheRoot =
+      process.env.MAGPIE_CACHE_DIR ||
+      process.env.XDG_CACHE_HOME ||
+      path.join(os.homedir(), ".cache");
+    const flagPath = path.join(cacheRoot, "magpie", "devin-cloud-trace.flag");
+    if (fs.existsSync(flagPath)) {
+      dir = fs.readFileSync(flagPath, "utf8").trim();
+    }
+  } catch {
+    dir = "";
+  }
+  _traceDirCache = { checkedAt: now, dir };
+  return dir;
+}
+
+export function createTraceContext(requestId) {
+  const dir = resolveTraceDir();
+  if (!dir) return null;
+  return {
+    dir,
+    requestId: String(requestId || `req_${Date.now()}`),
+    startedAt: Date.now(),
+    timestamp: new Date().toISOString(),
+    layer1_inbound: null,
+    layer2_compiled: null,
+    layer3_acp: {
+      timingsMs: {},
+      permissionRequestsCancelled: [],
+      requiredToolNudged: false,
+      poisonedDetected: false,
+      retriedAfterError: null,
+    },
+    layer4_outbound: null,
+  };
+}
+
+export function flushTraceContext(trace) {
+  if (!trace?.dir) return;
+  try {
+    fs.mkdirSync(trace.dir, { recursive: true, mode: 0o700 });
+    const safeId = trace.requestId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+    const file = path.join(trace.dir, `${trace.startedAt}-${safeId}.json`);
+    const payload = {
+      ...trace,
+      dir: undefined,
+      totalElapsedMs: Date.now() - trace.startedAt,
+    };
+    fs.writeFileSync(file, JSON.stringify(payload, null, 2), { mode: 0o600 });
+  } catch {
+    // Tracing is strictly best-effort and must never interfere with requests.
+  }
+}
+
+export function extractSafeHeaderNames(headersA, headersB) {
+  const names = new Set();
+  const collect = (h) => {
+    if (!h) return;
+    if (typeof h.forEach === "function") {
+      h.forEach((_, k) => names.add(String(k).toLowerCase()));
+    } else if (Array.isArray(h)) {
+      for (const entry of h) {
+        if (Array.isArray(entry) && entry[0]) names.add(String(entry[0]).toLowerCase());
+      }
+    } else if (typeof h === "object") {
+      for (const k of Object.keys(h)) names.add(String(k).toLowerCase());
+    }
+  };
+  collect(headersA);
+  collect(headersB);
+  return [...names]
+    .filter((k) => !/auth|token|key|cookie|secret/.test(k))
+    .sort();
+}
 
 export function toolsEnabled() {
   return process.env.MAGPIE_DEVIN_CLOUD_TOOLS !== "0";
@@ -757,6 +845,16 @@ export function computeMessageHashes(messages) {
   return (messages || []).map(computeMessageHash);
 }
 
+export function findCommonMessagePrefixLength(previousHashes, currentHashes) {
+  if (!Array.isArray(previousHashes) || !Array.isArray(currentHashes)) return 0;
+  const max = Math.min(previousHashes.length, currentHashes.length);
+  let i = 0;
+  while (i < max && previousHashes[i] === currentHashes[i]) {
+    i += 1;
+  }
+  return i;
+}
+
 export function computeToolsFingerprint(canonical, allowTools) {
   const activeTools = allowTools && canonical.toolChoice.mode !== "none" ? canonical.tools : [];
   const toolNames = activeTools.map((t) => t.name).sort();
@@ -789,7 +887,16 @@ function compactSchema(node, maxDescChars = 0) {
   if (!node || typeof node !== "object") return node;
   const out = {};
   for (const [k, v] of Object.entries(node)) {
-    if (k === "$schema" || k === "$id" || k === "additionalProperties") continue;
+    if (
+      k === "$schema" ||
+      k === "$id" ||
+      k === "$comment" ||
+      k === "additionalProperties" ||
+      k === "title" ||
+      k === "examples"
+    ) {
+      continue;
+    }
     if (k === "description" && typeof v === "string") {
       const cleaned = maxDescChars > 0
         ? truncateProse(v, maxDescChars)
@@ -957,11 +1064,11 @@ function formatToolsCatalog(tools) {
   // Keep 100% of tool names, parameter names, types, enums, and required keys,
   // while trimming verbose multi-paragraph prose descriptions so Turn 1 stays
   // compact and avoids Devin Cloud's 60KB single-message truncation wall.
-  const medium = render(260, 120);
-  if (Buffer.byteLength(medium, "utf8") <= COMPACT_TOOLS_BYTE_THRESHOLD * 1.6) {
+  const medium = render(240, 110);
+  if (Buffer.byteLength(medium, "utf8") <= COMPACT_TOOLS_BYTE_THRESHOLD * 1.35) {
     return medium;
   }
-  return render(140, 72);
+  return render(120, 64);
 }
 
 function takeSafePrefix(text, startIdx, maxChars, maxBytes) {

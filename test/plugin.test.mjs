@@ -562,6 +562,77 @@ test("DevinCloudClient reuses plain-worker session across concurrent 0-tool shor
   client.close();
 });
 
+test("DevinCloudClient reuses plain 0-tool sessions by append-only prefix hash (stateless classifier)", async () => {
+  const client = new DevinCloudClient({
+    token: "dummy",
+    orgId: "org-dummy",
+    sessionStorePath: null,
+  });
+  let createCalls = 0;
+  const sentPrompts = [];
+  client.connect = async () => {};
+  client.createSession = async () => {
+    createCalls += 1;
+    return {
+      sessionId: `cls_${createCalls}`,
+      configOptions: [{ configId: "devin_version", options: [{ value: "devin-opus-5-6-fast" }] }],
+    };
+  };
+  client.setSessionModel = async () => {};
+  client.archiveSession = async () => {};
+  client._sendChunkedPrompt = async ({ promptText, onText }) => {
+    sentPrompts.push(promptText);
+    const reply = "<severity>10</severity>";
+    onText?.(reply);
+    return { text: reply, thought: "", stopReason: "end_turn", messageIds: new Set([`m_${sentPrompts.length}`]) };
+  };
+
+  const spec = resolveCloudModel("claude-opus-5.6-fast");
+  const bigClassifierSystem = "You are a security monitor.\n" + "Rule line.\n".repeat(400);
+  const baseTranscript = [
+    { role: "user", text: "Fix bug", images: [] },
+    { role: "assistant", text: "Checking file", toolCalls: [] },
+    { role: "user", text: "Action 1: Read app.js", images: [] },
+  ];
+
+  // Call 1: full transcript + big system prompt
+  const r1 = await client.chatBridged({
+    model: spec,
+    canonical: {
+      system: bigClassifierSystem,
+      messages: baseTranscript,
+      tools: [],
+      toolChoice: { mode: "auto", name: null },
+      sessionHint: "sess-desktop-1",
+    },
+  });
+  assert.equal(createCalls, 1);
+  assert.equal(r1.reusedSession, false);
+
+  // Call 2: appends 1 new action WITHOUT feeding back Call 1's "<severity>10</severity>" reply
+  const r2 = await client.chatBridged({
+    model: spec,
+    canonical: {
+      system: bigClassifierSystem,
+      messages: [
+        ...baseTranscript,
+        { role: "user", text: "Action 2: Bash npm test", images: [] },
+      ],
+      tools: [],
+      toolChoice: { mode: "auto", name: null },
+      sessionHint: "sess-desktop-1",
+    },
+  });
+  assert.equal(createCalls, 1);
+  assert.equal(r2.reusedSession, true);
+  assert.equal(r2.sessionId, "cls_1");
+  // Call 2 must send ONLY the small newly appended delta, NOT re-send the 4KB+ system prompt
+  assert.ok(sentPrompts[1].length < sentPrompts[0].length / 4);
+  assert.equal(sentPrompts[1].includes("Action 2: Bash npm test"), true);
+  assert.equal(sentPrompts[1].includes("NEW INDEPENDENT EVALUATION"), true);
+  client.close();
+});
+
 test("compileFullPrompt includes custom randomized tool tags consistently", () => {
   const tag = createToolTagPair();
   const compiled = compileFullPrompt(
