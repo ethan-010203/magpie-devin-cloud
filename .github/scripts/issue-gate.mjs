@@ -254,7 +254,7 @@ async function runApply() {
         "- ✅ `npm test` 全部通过",
         "- ✅ `npm pack --dry-run` 包体检查通过",
         "",
-        `> 由 Codex Issue 自动化流水线（\`${model}\`）生成，即将进入独立只读二次审核与自动合并流程。`,
+        `> 由 Codex Issue 自动化流水线（\`${model}\`）生成，即将进入独立只读二次审核；默认由维护者确认后合并。`,
       ].join("\n");
 
       let pr;
@@ -323,7 +323,7 @@ async function runApply() {
             "",
             triage.reply_markdown,
             "",
-            `已自动通过本地语法/单测/安全红线并创建 PR #${pr.number}，正在进入独立只读二次审核与自动合并发版流程。`,
+            `已自动通过本地语法/单测/安全红线并创建 PR #${pr.number}，正在进入独立只读二次审核；默认由维护者确认后合并。`,
           ].join("\n"),
         },
         token,

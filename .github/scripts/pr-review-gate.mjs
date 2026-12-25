@@ -11,6 +11,7 @@ import path from "node:path";
 import { evaluatePrPolicy, parseUnifiedDiff } from "./pr-policy-gate.mjs";
 
 const REVIEW_MARKER_PREFIX = "<!-- magpie-codex-review:sha=";
+const CI_MARKER_PREFIX = "<!-- magpie-codex-ci:sha=";
 const MAX_DIFF_FOR_CODEX_BYTES = 180_000;
 
 function requiredEnv(name) {
@@ -154,8 +155,7 @@ export function filterValidInlineComments(inlineComments, diffText) {
   return out;
 }
 
-function formatReviewComment({ headSha, model, ciConclusion, policy, codexReview, codexError, mergeDecision, merged, mergeError }) {
-  const marker = `${REVIEW_MARKER_PREFIX}${headSha} -->`;
+function formatReviewComment({ headSha, marker = `${REVIEW_MARKER_PREFIX}${headSha} -->`, model, ciConclusion, policy, codexReview, codexError, mergeDecision, merged, mergeError }) {
   const lines = [
     marker,
     `## 🤖 Codex 自动 PR 审核报告 (\`${headSha.slice(0, 7)}\`)`,
@@ -212,10 +212,59 @@ async function resolveTargetPr(repo, token) {
   return (Array.isArray(openPrs) ? openPrs : []).find((pr) => pr?.head?.sha === headSha) || null;
 }
 
+// Fail closed: only a completed pull_request CI run for this exact SHA counts.
+export function evaluateCiRuns(runs, headSha) {
+  const latest = (Array.isArray(runs) ? runs : [])
+    .filter((run) => headSha && run?.head_sha === headSha && run.event === "pull_request")
+    .sort((a, b) => Number(b.id) - Number(a.id))[0];
+  if (!latest) return "missing";
+  if (latest.status !== "completed") return "pending";
+  return String(latest.conclusion || "unknown");
+}
+
+async function fetchCiConclusion(repo, headSha, token) {
+  try {
+    const query = `head_sha=${encodeURIComponent(headSha)}&event=pull_request&per_page=100`;
+    const data = await githubApi(`/repos/${repo}/actions/workflows/ci.yml/runs?${query}`, { token });
+    return evaluateCiRuns(data?.workflow_runs, headSha);
+  } catch (err) {
+    console.warn("[codex-gate] CI lookup failed:", err?.message || err);
+    return "unknown";
+  }
+}
+
+export function evaluateMergeSnapshot({ meta, pr, files, diff }) {
+  const policy = evaluatePrPolicy({ pr, files, diff });
+  const violations = [...policy.violations];
+  const headMoved = !meta?.headSha || pr?.head?.sha !== meta.headSha;
+  const baseMoved = !meta?.baseRef || pr?.base?.ref !== meta.baseRef;
+  if (headMoved) violations.push("PR head changed after review.");
+  if (baseMoved) violations.push("PR base branch changed after review.");
+  return {
+    ...policy,
+    violations,
+    passed: policy.passed && violations.length === 0,
+    stale: headMoved || baseMoved || pr?.state !== "open",
+  };
+}
+
+async function loadMergePolicy(repo, meta, token) {
+  try {
+    const prPath = `/repos/${repo}/pulls/${meta.number}`;
+    const files = await githubApi(`${prPath}/files?per_page=100`, { token });
+    const diff = await githubApi(prPath, { accept: "application/vnd.github.v3.diff", token });
+    // Read PR metadata last so labels and head SHA are as fresh as possible.
+    const pr = await githubApi(prPath, { token });
+    return evaluateMergeSnapshot({ meta, pr, files, diff });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { passed: false, stale: true, violations: [`Unable to re-check PR before merge: ${message}`], warnings: [] };
+  }
+}
+
 async function runPrepare() {
   const token = requiredEnv("GITHUB_TOKEN");
   const repo = requiredEnv("GITHUB_REPOSITORY");
-  const ciConclusion = String(process.env.CI_CONCLUSION || "success").trim();
   const model = String(process.env.CODEX_MODEL || "gpt-6.2-sol").trim();
   const outDir = String(process.env.PR_CONTEXT_DIR || "codex-pr-input").trim();
 
@@ -243,9 +292,22 @@ async function runPrepare() {
     return;
   }
 
+  const ciConclusion = await fetchCiConclusion(repo, headSha, token);
+  if (ciConclusion === "pending") {
+    console.log(`CI for PR #${pr.number} @ ${headSha} has not completed; skipping.`);
+    writeGithubOutput("should_review", "false");
+    return;
+  }
   if (ciConclusion !== "success") {
+    // Separate marker: a CI failure must not block review once CI later passes.
+    const ciMarker = `${CI_MARKER_PREFIX}${headSha}:${ciConclusion} -->`;
+    if (Array.isArray(comments) && comments.some((c) => typeof c?.body === "string" && c.body.includes(ciMarker))) {
+      writeGithubOutput("should_review", "false");
+      return;
+    }
     const body = formatReviewComment({
       headSha,
+      marker: ciMarker,
       model,
       ciConclusion,
       policy: null,
@@ -313,15 +375,14 @@ async function runPrepare() {
 async function runFinalize() {
   const token = requiredEnv("GITHUB_TOKEN");
   const repo = requiredEnv("GITHUB_REPOSITORY");
-  const ciConclusion = String(process.env.CI_CONCLUSION || "success").trim();
   const model = String(process.env.CODEX_MODEL || "gpt-6.2-sol").trim();
-  const autoMergeEnabled = process.env.AUTO_MERGE !== "false";
+  const autoMergeEnabled = process.env.AUTO_MERGE === "true";
   const contextDir = String(process.env.PR_CONTEXT_DIR || "codex-pr-input").trim();
   const codexOutputPath = String(process.env.CODEX_OUTPUT_PATH || "/tmp/codex-review-result.json").trim();
 
   const meta = JSON.parse(fs.readFileSync(path.join(contextDir, "pr-meta.json"), "utf8"));
   const diff = fs.readFileSync(path.join(contextDir, "pr.diff"), "utf8");
-  const { number: prNumber, headSha, policy } = meta;
+  const { number: prNumber, headSha } = meta;
 
   let codexReview = null;
   let codexError = null;
@@ -334,13 +395,6 @@ async function runFinalize() {
   } catch (err) {
     codexError = err instanceof Error ? err.message : String(err);
   }
-
-  const mergeDecision = decideAutoMerge({
-    ciPassed: ciConclusion === "success",
-    policy,
-    codexReview,
-    autoMergeEnabled,
-  });
 
   // Post inline line-level comments via PR Review API (best-effort)
   const validInline = codexReview ? filterValidInlineComments(codexReview.inline_comments, diff) : [];
@@ -358,6 +412,15 @@ async function runFinalize() {
       console.warn("[codex-gate] Inline review post failed (non-fatal):", err?.message || err);
     });
   }
+
+  const ciConclusion = await fetchCiConclusion(repo, headSha, token);
+  const policy = await loadMergePolicy(repo, meta, token);
+  const mergeDecision = decideAutoMerge({
+    ciPassed: ciConclusion === "success",
+    policy,
+    codexReview,
+    autoMergeEnabled,
+  });
 
   let merged = false;
   let mergeError = null;
@@ -396,7 +459,7 @@ async function runFinalize() {
     token,
   });
 
-  if (!merged && !policy.passed) {
+  if (!merged && !policy.passed && !policy.stale) {
     await githubApi(`/repos/${repo}/issues/${prNumber}/labels`, {
       method: "POST",
       body: { labels: ["needs-human"] },
