@@ -30,6 +30,7 @@ import {
   compileDeltaPrompt,
   compileFullPrompt,
   computeMessageHashes,
+  computeSystemPromptHash,
   createToolTagPair,
   diffDeclaredTools,
   findCommonMessagePrefixLength,
@@ -38,9 +39,11 @@ import {
   sha256,
   splitPromptIntoChunks,
   toolsEnabled,
+  traceContentEnabled,
 } from "./tool-bridge.mjs";
 import {
   detectNativeMcpCapabilities,
+  isSupportedNativeMcpMode,
   mcpToolResult,
   mcpToolsResult,
   nativeMcpServerId,
@@ -231,7 +234,16 @@ export function reusePlainWorkerEnabled() {
 }
 
 export function recycleSlotsEnabled() {
-  return process.env.MAGPIE_DEVIN_CLOUD_RECYCLE_SLOTS !== "0";
+  // Opt-in only: cross-conversation slot recycling shares a cloud VM history
+  // behind a prompt-level reset, so keep it disabled by default to guarantee
+  // strict conversation isolation unless the user explicitly sets =1.
+  return process.env.MAGPIE_DEVIN_CLOUD_RECYCLE_SLOTS === "1";
+}
+
+export function allowRemoteSleepEnabled() {
+  // Never put unknown/external Devin sessions (e.g. user's own Devin web/app
+  // sessions) to sleep on -32001 unless explicitly opted in.
+  return process.env.MAGPIE_DEVIN_CLOUD_SLEEP_EXTERNAL_SESSIONS === "1";
 }
 
 export function idleSleepMs() {
@@ -269,7 +281,14 @@ export function isPlainWorkerCandidate(
   return totalBytes <= PLAIN_WORKER_MAX_BYTES;
 }
 
-function defaultSessionStorePath(orgId) {
+export function sessionStoreScopeFingerprint(orgId, token = "", url = ACP_URL) {
+  const tokenHash = sha256(String(token || ""));
+  return sha256(
+    `${String(orgId || "default")}\u0000${tokenHash}\u0000${String(url || ACP_URL)}`,
+  ).slice(0, 16);
+}
+
+function defaultSessionStorePath(orgId, token = "", url = ACP_URL) {
   if (process.env.MAGPIE_DEVIN_CLOUD_SESSION_FILE) {
     return process.env.MAGPIE_DEVIN_CLOUD_SESSION_FILE;
   }
@@ -277,8 +296,8 @@ function defaultSessionStorePath(orgId) {
     process.env.MAGPIE_CACHE_DIR ||
     process.env.XDG_CACHE_HOME ||
     path.join(os.homedir(), ".cache");
-  const orgKey = sha256(String(orgId || "default")).slice(0, 12);
-  return path.join(cacheRoot, "magpie", `devin-cloud-sessions-${orgKey}.json`);
+  const scopeKey = sessionStoreScopeFingerprint(orgId, token, url);
+  return path.join(cacheRoot, "magpie", `devin-cloud-sessions-${scopeKey}.json`);
 }
 
 function sessionTtlMs() {
@@ -295,35 +314,33 @@ function maxPooledSessions() {
   return Number.isFinite(v) && v >= 1 ? Math.floor(v) : 6;
 }
 
-// Reads a Devin sign-in stored by Magpie (this plugin's `devin-cloud`
-// credential first, then the community Devin plugin's `devin` credential).
+// Reads the `devin-cloud` sign-in stored by Magpie.
 export function readDevinPluginAuth() {
   const candidates = [];
   if (process.env.MAGPIE_DEVIN_CLOUD_AUTH_FILE) {
     candidates.push(process.env.MAGPIE_DEVIN_CLOUD_AUTH_FILE);
-  }
-  if (process.env.MAGPIE_CONFIG_DIR) {
+  } else if (process.env.MAGPIE_CONFIG_DIR) {
     candidates.push(path.join(process.env.MAGPIE_CONFIG_DIR, "plugin-auth.json"));
+  } else {
+    candidates.push(path.join(os.homedir(), ".config", "magpie", "plugin-auth.json"));
   }
-  candidates.push(path.join(os.homedir(), ".config", "magpie", "plugin-auth.json"));
 
   for (const file of candidates) {
     try {
       const data = JSON.parse(fs.readFileSync(file, "utf8"));
-      for (const provider of ["devin-cloud", "devin"]) {
-        const entry = data?.[provider];
-        const entries = Array.isArray(entry) ? entry : entry ? [entry] : [];
-        for (const item of entries) {
-          const key =
-            typeof item === "string" ? item : item?.key || item?.access || item?.token;
-          if (typeof key === "string" && key.trim()) {
-            return {
-              key,
-              metadata: { ...(item?.metadata || {}) },
-              file,
-              provider,
-            };
-          }
+      const provider = "devin-cloud";
+      const entry = data?.[provider];
+      const entries = Array.isArray(entry) ? entry : entry ? [entry] : [];
+      for (const item of entries) {
+        const key =
+          typeof item === "string" ? item : item?.key || item?.access || item?.token;
+        if (typeof key === "string" && key.trim()) {
+          return {
+            key,
+            metadata: { ...(item?.metadata || {}) },
+            file,
+            provider,
+          };
         }
       }
     } catch {
@@ -556,13 +573,15 @@ export class DevinCloudClient {
     this.serverCapabilities = null;
     this.nativeMcpCapabilities = Object.freeze({ acp: false, http: false, stdio: false });
     this.nativeMcpServerId = nativeMcpServerId(orgId);
+    this._scopeFingerprint = sessionStoreScopeFingerprint(orgId, token, url);
+    this.ownedSessionIds = new Set();
     this.sessionStorePath =
       sessionStorePath === null || sessionStorePath === false
         ? null
         : typeof sessionStorePath === "string"
           ? sessionStorePath
           : persistSessionsEnabled()
-            ? defaultSessionStorePath(orgId)
+            ? defaultSessionStorePath(orgId, token, url)
             : null;
     this._loadPersistedSessions();
   }
@@ -575,13 +594,22 @@ export class DevinCloudClient {
     } catch {
       return;
     }
-    if (!data || data.version !== 1 || !Array.isArray(data.sessions)) return;
+    if (!data || (data.version !== 1 && data.version !== 2) || !Array.isArray(data.sessions)) return;
+    // Enforce strict account + endpoint isolation even when a fixed
+    // MAGPIE_DEVIN_CLOUD_SESSION_FILE path is shared across accounts.
+    if (data.scopeFingerprint !== this._scopeFingerprint) return;
     const now = Date.now();
     const ttl = sessionTtlMs();
     const limit = maxPooledSessions();
+    if (Array.isArray(data.ownedSessionIds)) {
+      for (const id of data.ownedSessionIds) {
+        if (typeof id === "string" && id) this.ownedSessionIds.add(id);
+      }
+    }
     const fresh = [];
     for (const item of data.sessions) {
       if (!item || typeof item !== "object" || !item.poolKey || !item.sessionId) continue;
+      this.ownedSessionIds.add(String(item.sessionId));
       const lastUsedAt = Number(item.lastUsedAt) || 0;
       if (now - lastUsedAt > ttl) {
         this._staleSessionIdsToArchive.push(String(item.sessionId));
@@ -608,6 +636,7 @@ export class DevinCloudClient {
         poolKey: String(item.poolKey),
         modelValue: String(item.modelValue || ""),
         systemBytes: typeof item.systemBytes === "number" ? item.systemBytes : 0,
+        systemHash: typeof item.systemHash === "string" ? item.systemHash : "",
         declaredTools,
         sentPrefixHashes: Array.isArray(item.sentPrefixHashes) ? item.sentPrefixHashes.map(String) : [],
         lastAssistant: item.lastAssistant && typeof item.lastAssistant === "object" ? item.lastAssistant : null,
@@ -632,6 +661,7 @@ export class DevinCloudClient {
       for (const slot of data.recycledSlots) {
         if (!slot || typeof slot !== "object" || !slot.sessionId) continue;
         const sid = String(slot.sessionId);
+        this.ownedSessionIds.add(sid);
         if (seenActive.has(sid)) continue;
         const turns = Number(slot.slotTurns) || 0;
         const slotLastUsed = Number(slot.lastUsedAt) || 0;
@@ -670,6 +700,7 @@ export class DevinCloudClient {
         sessionId: entry.sessionId,
         modelValue: entry.modelValue || "",
         systemBytes: typeof entry.systemBytes === "number" ? entry.systemBytes : 0,
+        systemHash: typeof entry.systemHash === "string" ? entry.systemHash : "",
         declaredTools: entry.declaredTools instanceof Map ? [...entry.declaredTools.entries()] : [],
         sentPrefixHashes: Array.isArray(entry.sentPrefixHashes) ? entry.sentPrefixHashes.slice(-256) : [],
         lastAssistant: entry.lastAssistant || null,
@@ -697,10 +728,12 @@ export class DevinCloudClient {
         lastUsedAt: s.lastUsedAt || Date.now(),
       }));
     const payload = JSON.stringify({
-      version: 1,
+      version: 2,
+      scopeFingerprint: this._scopeFingerprint,
       savedAt: Date.now(),
       sessions: records,
       recycledSlots: standby,
+      ownedSessionIds: [...this.ownedSessionIds].slice(-128),
     });
     try {
       fs.mkdirSync(path.dirname(this.sessionStorePath), { recursive: true, mode: 0o700 });
@@ -944,8 +977,13 @@ export class DevinCloudClient {
           this.serverCapabilities = result?.capabilities || result?.agentCapabilities || null;
           this.nativeMcpCapabilities = detectNativeMcpCapabilities(result);
           this._closingRequested = false;
+          const detectedMode = selectNativeMcpMode(this.nativeMcpCapabilities);
           this.logger.info?.(
-            `[magpie-devin-cloud] Devin MCP transport: ${selectNativeMcpMode(this.nativeMcpCapabilities)}`,
+            isSupportedNativeMcpMode(detectedMode)
+              ? `[magpie-devin-cloud] Devin MCP transport: ${detectedMode} (native MCP enabled)`
+              : detectedMode === "none"
+                ? "[magpie-devin-cloud] Devin MCP transport: none (using compatibility tool bridge)"
+                : `[magpie-devin-cloud] Devin MCP transport: ${detectedMode} (unsupported by client; using compatibility tool bridge)`,
           );
           this.initialized = true;
           this._flushStalePersistedSessions();
@@ -975,6 +1013,10 @@ export class DevinCloudClient {
 
   nativeMcpMode() {
     return selectNativeMcpMode(this.nativeMcpCapabilities);
+  }
+
+  nativeMcpSupported() {
+    return isSupportedNativeMcpMode(this.nativeMcpMode());
   }
 
   async _openSocket() {
@@ -1204,13 +1246,15 @@ export class DevinCloudClient {
     });
   }
 
-  _rpc(method, params, timeoutMs = 30000) {
-    return new Promise((resolve, reject) => {
+  _rpcWithHandle(method, params, timeoutMs = 30000) {
+    let rpcId = null;
+    const promise = new Promise((resolve, reject) => {
       if (!isOpen(this.ws)) {
         reject(transportError("Devin Cloud WebSocket is not connected", 503));
         return;
       }
       const id = ++this.seq;
+      rpcId = id;
       const rawTimeout = Number(timeoutMs);
       const timer = Number.isFinite(rawTimeout) && rawTimeout > 0
         ? setTimeout(() => {
@@ -1231,6 +1275,10 @@ export class DevinCloudClient {
           if (timer) clearTimeout(timer);
           reject(error);
         },
+        cancel: () => {
+          if (timer) clearTimeout(timer);
+          this.pending.delete(id);
+        },
       });
       try {
         this.lastSentAt = Date.now();
@@ -1246,6 +1294,19 @@ export class DevinCloudClient {
         );
       }
     });
+    return {
+      id: rpcId,
+      promise,
+      cancel: () => {
+        if (rpcId !== null) {
+          this.pending.get(rpcId)?.cancel?.();
+        }
+      },
+    };
+  }
+
+  _rpc(method, params, timeoutMs = 30000) {
+    return this._rpcWithHandle(method, params, timeoutMs).promise;
   }
 
   cancelSession(sessionId) {
@@ -1260,11 +1321,13 @@ export class DevinCloudClient {
     // Sleep first so Devin Cloud immediately releases the concurrent VM slot,
     // then archive so temporary API sessions do not clutter the Devin sidebar.
     await this.sleepSession(sessionId).catch(() => undefined);
-    return this._rpc(
+    const res = await this._rpc(
       "_cognition.ai/sessions/bulkArchive",
       { session_ids: [sessionId], archive: true },
       10000,
     );
+    this.ownedSessionIds.delete(String(sessionId));
+    return res;
   }
 
   async _freeConcurrentSessions(excludeSessionId = "", targetCount = 2) {
@@ -1297,15 +1360,19 @@ export class DevinCloudClient {
     if (freed.length > 0) this._savePersistedSessions();
     if (freed.length >= targetCount) return freed;
 
-    // 2) If slots are still held by older/external sessions on this account,
-    //    query `session/list` and non-destructively put the oldest idle running
-    //    sessions to sleep (preserving their history while freeing VM slots).
+    // 2) If slots are still needed, check `session/list` ONLY for plugin-owned
+    //    sessions (e.g. from an earlier run) — never touch user-created Devin
+    //    web/desktop sessions unless MAGPIE_DEVIN_CLOUD_SLEEP_EXTERNAL_SESSIONS=1.
+    const allowExternal = allowRemoteSleepEnabled();
+    if (!allowExternal && this.ownedSessionIds.size === 0) return freed;
+
     try {
       const listed = await this._rpc("session/list", {}, 10000);
       const remoteRunning = (listed?.sessions || [])
         .filter((s) => {
           const sid = String(s?.sessionId || "");
           if (!sid || excluded.has(sid)) return false;
+          if (!allowExternal && !this.ownedSessionIds.has(sid)) return false;
           const status = String(s?._meta?.["cognition.ai/sessionStatus"] || "").toLowerCase();
           return status === "running";
         })
@@ -1336,6 +1403,7 @@ export class DevinCloudClient {
     if (!created?.sessionId) {
       throw new Error("Devin Cloud session/new returned no sessionId");
     }
+    this.ownedSessionIds.add(String(created.sessionId));
     if (Array.isArray(created.configOptions)) {
       updateModelsFromConfigOptions(created.configOptions);
       this._modelsFetchedAt = Date.now();
@@ -1653,6 +1721,7 @@ export class DevinCloudClient {
       const turnToken = Symbol("devin-cloud-turn");
       const turnTimeout = Number(timeoutMs);
       let activityTimer = null;
+      let promptRpcHandle = null;
       const messages = new Map();
       const thoughts = new Map();
       const turnMessageIds = new Set();
@@ -1662,6 +1731,10 @@ export class DevinCloudClient {
         if (activityTimer) {
           clearTimeout(activityTimer);
           activityTimer = null;
+        }
+        if (promptRpcHandle) {
+          promptRpcHandle.cancel();
+          promptRpcHandle = null;
         }
         if (signal) signal.removeEventListener("abort", onAbort);
         if (this.turns.get(sessionId)?.token === turnToken) {
@@ -1947,12 +2020,13 @@ export class DevinCloudClient {
         ? promptBlocks
         : buildAcpPromptBlocks(promptText);
 
-      this._rpc(
-        "session/prompt",
-        { sessionId, prompt },
-        Number.isFinite(turnTimeout) && turnTimeout > 0 ? Math.max(turnTimeout, 60000) : 60000,
-      )
+      // Turn liveness is governed solely by `activityTimer` (reset on every
+      // `session/update` and disabled when `timeoutMs === 0`), avoiding any
+      // conflict with a fixed non-resettable RPC timeout on long goals.
+      promptRpcHandle = this._rpcWithHandle("session/prompt", { sessionId, prompt }, 0);
+      promptRpcHandle.promise
         .then((result) => {
+          promptRpcHandle = null;
           promptAccepted = true;
           armActivityTimer();
           if (!settled && pendingIdleStopReason !== null) {
@@ -1969,7 +2043,10 @@ export class DevinCloudClient {
             }, 300);
           }
         })
-        .catch((error) => fail(error));
+        .catch((error) => {
+          promptRpcHandle = null;
+          fail(error);
+        });
     });
     initial.continuation = continuation;
     return initial;
@@ -2027,11 +2104,15 @@ export class DevinCloudClient {
         priorMessageIds: seenIds.size > 0 ? seenIds : null,
       });
       if (trace) {
-        trace.layer3_acp.timingsMs.intermediateChunksMs.push({
+        const chunkMeta = {
           chunk: i + 1,
           ms: Date.now() - tChunk,
-          ackPreview: String(ackRes?.text || "").slice(0, 120),
-        });
+          ackChars: String(ackRes?.text || "").length,
+        };
+        if (traceContentEnabled()) {
+          chunkMeta.ackPreview = String(ackRes?.text || "").slice(0, 120);
+        }
+        trace.layer3_acp.timingsMs.intermediateChunksMs.push(chunkMeta);
       }
       if (ackRes?.messageIds) {
         for (const id of ackRes.messageIds) seenIds.add(id);
@@ -2075,11 +2156,13 @@ export class DevinCloudClient {
       trace.layer3_acp.timingsMs.finalChunkTotalMs = Date.now() - tFinal;
       trace.layer3_acp.rawThoughtChars = (finalRes?.thought || "").length;
       trace.layer3_acp.rawAgentTextChars = (finalRes?.text || "").length;
-      const rawTxt = String(finalRes?.text || "");
-      trace.layer3_acp.rawAgentPreview =
-        rawTxt.length <= 1000
-          ? rawTxt
-          : `${rawTxt.slice(0, 500)}\n...[${rawTxt.length - 1000} chars omitted]...\n${rawTxt.slice(-500)}`;
+      if (traceContentEnabled()) {
+        const rawTxt = String(finalRes?.text || "");
+        trace.layer3_acp.rawAgentPreview =
+          rawTxt.length <= 1000
+            ? rawTxt
+            : `${rawTxt.slice(0, 500)}\n...[${rawTxt.length - 1000} chars omitted]...\n${rawTxt.slice(-500)}`;
+      }
       trace.layer3_acp.stopReason = finalRes?.stopReason || "end_turn";
     }
     if (finalRes?.messageIds) {
@@ -2157,10 +2240,12 @@ export class DevinCloudClient {
     if (trace) trace.layer3_acp.timingsMs.connectMs = Date.now() - tConnect;
     this._pruneSessions(archive);
 
-    const nativeMcp = this.nativeMcpMode() === "acp" && allowTools && canonical.tools.length > 0;
+    const nativeMcp = this.nativeMcpSupported() && allowTools && canonical.tools.length > 0;
     const hasTools = Boolean((nativeMcp || allowTools) && canonical.toolChoice.mode !== "none" && canonical.tools.length > 0);
     const modeTag = hasTools ? "tools" : "plain";
     const messageHashes = computeMessageHashes(canonical.messages);
+    const currentSystemBytes = Buffer.byteLength(canonical.system || "", "utf8");
+    const currentSystemHash = computeSystemPromptHash(canonical.system || "");
 
     // Lightweight 0-tool single-turn side requests (titles, classifiers,
     // suggestions) share a dedicated per-model worker session instead of
@@ -2171,13 +2256,11 @@ export class DevinCloudClient {
     });
 
     // Key by model + conversation identity + tools-vs-plain mode (NOT exact
-    // tool list hash). For plain (0-tool) sessions, also tag by a short hash of
-    // the system prompt prefix so distinct background callers sharing the same
-    // session header (e.g. Claude Desktop auto-mode classifier vs title maker)
-    // never evict each other from the session pool.
-    const plainSysTag = hasTools
-      ? ""
-      : `:${sha256(String(canonical.system || "").slice(0, 512)).slice(0, 8)}`;
+    // tool list hash). For plain (0-tool) sessions, tag with the full
+    // normalized system prompt hash so distinct background callers sharing the
+    // same session header (e.g. Claude Desktop auto-mode classifier vs title
+    // maker) never evict each other and edits beyond 512 bytes are detected.
+    const plainSysTag = hasTools ? "" : `:${currentSystemHash.slice(0, 12)}`;
     const poolKey = singleSession
       ? `${spec.value}\u0000single`
       : usePlainWorker
@@ -2281,10 +2364,11 @@ export class DevinCloudClient {
                 matchStatus = "worker_turn_limit";
               }
             } else {
-              const currentSystemBytes = Buffer.byteLength(canonical.system || "", "utf8");
               const systemDrifted =
-                typeof existing.systemBytes === "number" &&
-                Math.abs(currentSystemBytes - existing.systemBytes) > 4096;
+                typeof existing.systemHash === "string" && existing.systemHash
+                  ? existing.systemHash !== currentSystemHash
+                  : typeof existing.systemBytes === "number" &&
+                    Math.abs(currentSystemBytes - existing.systemBytes) > 4096;
               const matchIdx = systemDrifted
                 ? -1
                 : findLastAssistantMatchIndex(
@@ -2479,7 +2563,8 @@ export class DevinCloudClient {
             sessionId,
             poolKey,
             modelValue: spec.value,
-            systemBytes: Buffer.byteLength(canonical.system || "", "utf8"),
+            systemBytes: currentSystemBytes,
+            systemHash: currentSystemHash,
             declaredTools: nextDeclaredTools,
             sentPrefixHashes: [],
             lastAssistant: null,
@@ -2607,10 +2692,12 @@ export class DevinCloudClient {
               // it MUST obey the 29.2K follow-up char cap rather than 57.5K!
               isFreshSession: !reusedSession && !recycledSlot,
               onText: (delta) => parser.push(delta),
-              onThought: (delta) => {
-                emittedAnything = true;
-                onThought?.(delta);
-              },
+              onThought: onThought
+                ? (delta) => {
+                    emittedAnything = true;
+                    onThought(delta);
+                  }
+                : null,
               onNativeToolCall: (call) => {
                 emittedAnything = true;
                 onToolCall?.(call);
@@ -2744,7 +2831,8 @@ export class DevinCloudClient {
           entry.slept = false;
           entry.sleepingAt = 0;
           entry.slotTurns = (entry.slotTurns || 0) + 1;
-          entry.systemBytes = Buffer.byteLength(canonical.system || "", "utf8");
+          entry.systemBytes = currentSystemBytes;
+          entry.systemHash = currentSystemHash;
           entry.declaredTools = nextDeclaredTools;
           entry.sentPrefixHashes = messageHashes;
           if (entry.isPlainWorker) {

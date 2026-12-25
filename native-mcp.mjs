@@ -28,6 +28,13 @@ export function selectNativeMcpMode(capabilities) {
   return "none";
 }
 
+// This client currently implements the MCP-over-ACP transport (`mcp/message`)
+// only. Server-advertised HTTP or stdio transports fall back to the
+// compatibility tool bridge until those transports are implemented.
+export function isSupportedNativeMcpMode(mode) {
+  return mode === "acp";
+}
+
 export function nativeMcpServerId(orgId = "") {
   const suffix = String(orgId || "local").replace(/[^a-zA-Z0-9_.-]/g, "_").slice(0, 48);
   return `magpie-local-tools:${suffix || "local"}`;

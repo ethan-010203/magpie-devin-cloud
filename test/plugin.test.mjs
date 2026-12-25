@@ -8,12 +8,15 @@ import {
   DevinCloudClient,
   classifyErrorStatus,
   isPlainWorkerCandidate,
+  readDevinPluginAuth,
+  recycleSlotsEnabled,
   resolveAcpLocale,
   resolveCloudModel,
 } from "../cloud-client.mjs";
-import { classicFetch } from "../index.mjs";
+import { classicFetch, shouldExposeThinking } from "../index.mjs";
 import {
   detectNativeMcpCapabilities,
+  isSupportedNativeMcpMode,
   selectNativeMcpMode,
 } from "../native-mcp.mjs";
 import {
@@ -31,6 +34,7 @@ import {
   buildDeclaredToolsMap,
   buildLastAssistantSummary,
   compileFullPrompt,
+  computeSystemPromptHash,
   createToolTagPair,
   diffDeclaredTools,
   matchesLastAssistant,
@@ -52,6 +56,10 @@ test("native-mcp rejects explicit false and prefers acp > http > stdio", () => {
   });
   assert.deepEqual(capsHttp, { acp: false, http: true, stdio: true });
   assert.equal(selectNativeMcpMode(capsHttp), "http");
+  assert.equal(isSupportedNativeMcpMode("acp"), true);
+  assert.equal(isSupportedNativeMcpMode("http"), false);
+  assert.equal(isSupportedNativeMcpMode("stdio"), false);
+  assert.equal(isSupportedNativeMcpMode("none"), false);
 });
 
 test("prompt-filter strips maximal exact blocks, devin-connect text, and Devin tools", () => {
@@ -429,11 +437,12 @@ test("DevinCloudClient deduplicates concurrent first-turn createSession and nudg
   assert.equal(res1.toolCalls[0].name, "Read");
   assert.equal(streamedText1.join(""), "");
 
-  // Concurrent second request waited on createGate + busy lock and recycled
-  // the evicted slot instead of creating a second cloud session!
-  assert.equal(createCalls, 1);
-  assert.equal(res2.recycledSlot, true);
-  assert.equal(res2.sessionId, "sess_1");
+  // Concurrent second request waited on createGate + busy lock; with default
+  // strict isolation (recycleSlots off), the mismatched second request gets a
+  // fresh isolated session rather than sharing sess_1's cloud history.
+  assert.equal(createCalls, 2);
+  assert.equal(res2.recycledSlot, false);
+  assert.equal(res2.sessionId, "sess_2");
   assert.equal(res2.text, "Second queued turn response");
   client.close();
 });
@@ -744,7 +753,10 @@ test("DevinCloudClient does not swallow -32001 RPC error behind early idle/refus
   client.close();
 });
 
-test("v0.7.0 fixed-slot recycling reuses evicted slots across models and persists standby slots", async () => {
+test("v0.7.0 fixed-slot recycling (opt-in) reuses evicted slots across models and persists standby slots", async () => {
+  const prevRecycle = process.env.MAGPIE_DEVIN_CLOUD_RECYCLE_SLOTS;
+  assert.equal(recycleSlotsEnabled(), false); // disabled by default in v0.8.0
+  process.env.MAGPIE_DEVIN_CLOUD_RECYCLE_SLOTS = "1";
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-dc-recycle-"));
   const storePath = path.join(tmpDir, "sessions.json");
   try {
@@ -846,6 +858,8 @@ test("v0.7.0 fixed-slot recycling reuses evicted slots across models and persist
     assert.deepEqual(switched, [{ sid: "slot_1", value: "devin-gpt-6-3-astra" }]);
     client2.close({ archive: true });
   } finally {
+    if (prevRecycle === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_RECYCLE_SLOTS;
+    else process.env.MAGPIE_DEVIN_CLOUD_RECYCLE_SLOTS = prevRecycle;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
@@ -946,62 +960,69 @@ test("v0.7.0 idle auto-sleep frees slots while preserving wakeable delta session
 });
 
 test("v0.7.1 recovers cleanly when a woken/recycled slot returns an empty turn before first byte", async () => {
+  const prevRecycle = process.env.MAGPIE_DEVIN_CLOUD_RECYCLE_SLOTS;
+  process.env.MAGPIE_DEVIN_CLOUD_RECYCLE_SLOTS = "1";
   const client = new DevinCloudClient({
     token: "dummy",
     orgId: "org-empty-recover",
     sessionStorePath: null,
   });
-  let createCalls = 0;
-  let sendCalls = 0;
-  client.connect = async () => {};
-  client.createSession = async () => {
-    createCalls += 1;
-    return {
-      sessionId: `fresh_${createCalls}`,
-      configOptions: [{ configId: "devin_version", options: [{ value: "devin-opus-5-6-fast" }] }],
+  try {
+    let createCalls = 0;
+    let sendCalls = 0;
+    client.connect = async () => {};
+    client.createSession = async () => {
+      createCalls += 1;
+      return {
+        sessionId: `fresh_${createCalls}`,
+        configOptions: [{ configId: "devin_version", options: [{ value: "devin-opus-5-6-fast" }] }],
+      };
     };
-  };
-  client.setSessionModel = async () => {};
-  client.switchSessionModel = async () => {};
-  client.archiveSession = async () => {};
-  client.sleepSession = async () => {};
+    client.setSessionModel = async () => {};
+    client.switchSessionModel = async () => {};
+    client.archiveSession = async () => {};
+    client.sleepSession = async () => {};
 
-  // Pre-seed a standby sleeping recycled slot that misbehaves with an empty response
-  client.recycledSlots.push({
-    sessionId: "slot_stale_empty",
-    modelValue: "devin-opus-5-6-fast",
-    slotTurns: 5,
-    slept: true,
-    sleepingAt: Date.now() - 20_000,
-    seenMessageIds: new Set(),
-    lastUsedAt: Date.now() - 60_000,
-  });
+    // Pre-seed a standby sleeping recycled slot that misbehaves with an empty response
+    client.recycledSlots.push({
+      sessionId: "slot_stale_empty",
+      modelValue: "devin-opus-5-6-fast",
+      slotTurns: 5,
+      slept: true,
+      sleepingAt: Date.now() - 20_000,
+      seenMessageIds: new Set(),
+      lastUsedAt: Date.now() - 60_000,
+    });
 
-  client._sendChunkedPrompt = async ({ sessionId, onText }) => {
-    sendCalls += 1;
-    if (sessionId === "slot_stale_empty") {
-      // Simulate empty mid-suspend race turn
-      return { text: "", thought: "", stopReason: "end_turn", messageIds: new Set() };
-    }
-    onText?.("RECOVERED_CLEANLY");
-    return { text: "RECOVERED_CLEANLY", thought: "", stopReason: "end_turn", messageIds: new Set(["m2"]) };
-  };
+    client._sendChunkedPrompt = async ({ sessionId, onText }) => {
+      sendCalls += 1;
+      if (sessionId === "slot_stale_empty") {
+        // Simulate empty mid-suspend race turn
+        return { text: "", thought: "", stopReason: "end_turn", messageIds: new Set() };
+      }
+      onText?.("RECOVERED_CLEANLY");
+      return { text: "RECOVERED_CLEANLY", thought: "", stopReason: "end_turn", messageIds: new Set(["m2"]) };
+    };
 
-  const res = await client.chatBridged({
-    model: resolveCloudModel("claude-opus-5.6-fast"),
-    canonical: {
-      system: "Sys",
-      messages: [{ role: "user", text: "Hello", images: [] }],
-      tools: [],
-      toolChoice: { mode: "auto", name: null },
-      sessionHint: "recover-empty",
-    },
-  });
-  assert.equal(sendCalls, 2);
-  assert.equal(createCalls, 1);
-  assert.equal(res.sessionId, "fresh_1");
-  assert.equal(res.text, "RECOVERED_CLEANLY");
-  client.close();
+    const res = await client.chatBridged({
+      model: resolveCloudModel("claude-opus-5.6-fast"),
+      canonical: {
+        system: "Sys",
+        messages: [{ role: "user", text: "Hello", images: [] }],
+        tools: [],
+        toolChoice: { mode: "auto", name: null },
+        sessionHint: "recover-empty",
+      },
+    });
+    assert.equal(sendCalls, 2);
+    assert.equal(createCalls, 1);
+    assert.equal(res.sessionId, "fresh_1");
+    assert.equal(res.text, "RECOVERED_CLEANLY");
+  } finally {
+    client.close();
+    if (prevRecycle === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_RECYCLE_SLOTS;
+    else process.env.MAGPIE_DEVIN_CLOUD_RECYCLE_SLOTS = prevRecycle;
+  }
 });
 
 test("v0.7.2 canonical sorted-key hashing makes tool diffs and lastAssistant immune to Go/JS JSON key reordering", () => {
@@ -1065,4 +1086,486 @@ test("compileFullPrompt includes custom randomized tool tags consistently", () =
   assert.equal(compiled.promptText.includes(tag.open), true);
   assert.equal(compiled.promptText.includes(tag.close), true);
   assert.equal(compiled.promptText.includes(TOOL_CALL_OPEN), false);
+});
+
+test("v0.8.0: session/prompt relies on resettable activity watchdog with no conflicting RPC timer", async () => {
+  const client = new DevinCloudClient({
+    token: "dummy",
+    orgId: "org-timeout",
+    sessionStorePath: null,
+  });
+  try {
+    let promptRpcId = 0;
+    client.ws = {
+      readyState: 1,
+      send(raw) {
+        const msg = JSON.parse(raw);
+        if (msg.method === "session/prompt") {
+          promptRpcId = msg.id;
+          // Turn starts immediately, then streams 3 chunks spaced 45ms apart
+          // (> total 80ms timeoutMs) BEFORE session/prompt RPC resolves.
+          setTimeout(() => {
+            client._onMessage(client.ws, {
+              data: JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: { sessionId: "s_long", update: { sessionUpdate: "state_update", state: "running" } },
+              }),
+            });
+            client._onMessage(client.ws, {
+              data: JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: { sessionId: "s_long", update: { sessionUpdate: "agent_message_chunk", messageId: "m1", content: { type: "text", text: "A" } } },
+              }),
+            });
+          }, 35);
+          setTimeout(() => {
+            client._onMessage(client.ws, {
+              data: JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: { sessionId: "s_long", update: { sessionUpdate: "agent_message_chunk", messageId: "m1", content: { type: "text", text: "B" } } },
+              }),
+            });
+          }, 80);
+          setTimeout(() => {
+            client._onMessage(client.ws, {
+              data: JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: { sessionId: "s_long", update: { sessionUpdate: "agent_message_chunk", messageId: "m1", content: { type: "text", text: "C" } } },
+              }),
+            });
+            client._onMessage(client.ws, {
+              data: JSON.stringify({ jsonrpc: "2.0", id: promptRpcId, result: {} }),
+            });
+            client._onMessage(client.ws, {
+              data: JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: { sessionId: "s_long", update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" } },
+              }),
+            });
+          }, 125);
+        }
+      },
+    };
+
+    // Total duration (~130ms) exceeds inactivity timeout (80ms), yet succeeds
+    // because every chunk resets the activity timer and RPC has no static timer!
+    const res = await client._promptOnSession({
+      sessionId: "s_long",
+      promptText: "work",
+      timeoutMs: 80,
+    });
+    assert.equal(res.text, "ABC");
+    assert.equal(client.pending.size, 0);
+
+    // Verify timeoutMs === 0 disables watchdog & RPC timeout cleanly
+    const resNoTimeout = await client._promptOnSession({
+      sessionId: "s_long",
+      promptText: "work-infinite",
+      timeoutMs: 0,
+    });
+    assert.equal(resNoTimeout.text, "ABC");
+    assert.equal(client.pending.size, 0);
+
+    // Verify inactivity timeout still cancels orphaned pending RPC cleanly
+    client.cancelSession = async () => {};
+    client.ws = { readyState: 1, send() {} };
+    await assert.rejects(
+      () => client._promptOnSession({ sessionId: "s_hang", promptText: "hang", timeoutMs: 40 }),
+      /no activity/,
+    );
+    assert.equal(client.pending.size, 0);
+  } finally {
+    client.close();
+  }
+});
+
+test("v0.8.0: _freeConcurrentSessions never sleeps user-owned external Devin sessions by default", async () => {
+  const client = new DevinCloudClient({
+    token: "dummy",
+    orgId: "org-safe-sleep",
+    sessionStorePath: null,
+  });
+  const slept = [];
+  client.ownedSessionIds.add("plugin_orphan_1");
+  client.sleepSession = async (sid) => {
+    slept.push(sid);
+    return {};
+  };
+  client._rpc = async (method) => {
+    if (method === "session/list") {
+      return {
+        sessions: [
+          { sessionId: "user_web_session", _meta: { "cognition.ai/sessionStatus": "running", "cognition.ai/sortUpdatedAt": "2026-01-01T00:00:00Z" } },
+          { sessionId: "plugin_orphan_1", _meta: { "cognition.ai/sessionStatus": "running", "cognition.ai/sortUpdatedAt": "2026-01-02T00:00:00Z" } },
+        ],
+      };
+    }
+    return {};
+  };
+
+  const freed = await client._freeConcurrentSessions("", 2);
+  assert.deepEqual(freed, ["plugin_orphan_1"]);
+  assert.deepEqual(slept, ["plugin_orphan_1"]);
+  assert.equal(slept.includes("user_web_session"), false);
+  client.close();
+});
+
+test("v0.8.0: persisted session cache isolates accounts by token and endpoint", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-dc-iso-"));
+  const sharedPath = path.join(tmpDir, "shared-sessions.json");
+  const prevCacheDir = process.env.MAGPIE_CACHE_DIR;
+  process.env.MAGPIE_CACHE_DIR = tmpDir;
+  try {
+    // 1) Default store paths differ for different tokens or URLs on the SAME orgId
+    const a = new DevinCloudClient({ token: "tok_A", orgId: "same_org", url: "wss://app.devin.ai/api/acp/live" });
+    const b = new DevinCloudClient({ token: "tok_B", orgId: "same_org", url: "wss://app.devin.ai/api/acp/live" });
+    const c = new DevinCloudClient({ token: "tok_A", orgId: "same_org", url: "wss://staging.devin.ai/api/acp/live" });
+    assert.notEqual(a.sessionStorePath, b.sessionStorePath);
+    assert.notEqual(a.sessionStorePath, c.sessionStorePath);
+    a.close();
+    b.close();
+    c.close();
+
+    // 2) Even when sharing an explicit MAGPIE_DEVIN_CLOUD_SESSION_FILE path,
+    //    scopeFingerprint prevents token B from loading token A's sessions!
+    const acctA = new DevinCloudClient({ token: "tok_A", orgId: "same_org", sessionStorePath: sharedPath });
+    acctA.sessions.set("devin-opus-5-6-fast\u0000hint:s1\u0000tools", {
+      sessionId: "acctA_sess_1",
+      poolKey: "devin-opus-5-6-fast\u0000hint:s1\u0000tools",
+      modelValue: "devin-opus-5-6-fast",
+      systemBytes: 10,
+      systemHash: computeSystemPromptHash("Sys"),
+      declaredTools: new Map(),
+      lastAssistant: null,
+      toolTag: createToolTagPair(),
+      isPlainWorker: false,
+      workerTurns: 0,
+      seenMessageIds: new Set(),
+      busy: false,
+      nativeTurn: null,
+      idleWaiters: new Set(),
+      lastUsedAt: Date.now(),
+    });
+    acctA.close();
+
+    const acctB = new DevinCloudClient({ token: "tok_B", orgId: "same_org", sessionStorePath: sharedPath });
+    assert.equal(acctB.sessions.size, 0);
+    acctB.close();
+  } finally {
+    if (prevCacheDir === undefined) delete process.env.MAGPIE_CACHE_DIR;
+    else process.env.MAGPIE_CACHE_DIR = prevCacheDir;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v0.8.0: readDevinPluginAuth ignores legacy 'devin' provider and reads only 'devin-cloud'", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-dc-auth-"));
+  const authFile = path.join(tmpDir, "plugin-auth.json");
+  const prevAuth = process.env.MAGPIE_DEVIN_CLOUD_AUTH_FILE;
+  process.env.MAGPIE_DEVIN_CLOUD_AUTH_FILE = authFile;
+  try {
+    fs.writeFileSync(authFile, JSON.stringify({
+      devin: { key: "legacy_token", metadata: { orgId: "legacy_org" } },
+    }));
+    assert.equal(readDevinPluginAuth(), null);
+
+    fs.writeFileSync(authFile, JSON.stringify({
+      devin: { key: "legacy_token", metadata: { orgId: "legacy_org" } },
+      "devin-cloud": { key: "cloud_token", metadata: { orgId: "cloud_org" } },
+    }));
+    const found = readDevinPluginAuth();
+    assert.equal(found?.provider, "devin-cloud");
+    assert.equal(found?.key, "cloud_token");
+  } finally {
+    if (prevAuth === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_AUTH_FILE;
+    else process.env.MAGPIE_DEVIN_CLOUD_AUTH_FILE = prevAuth;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v0.8.0: full system prompt hash detects same-length/small edits while ignoring volatile <system-reminder>", async () => {
+  assert.equal(
+    computeSystemPromptHash("Rule A\n<system-reminder>time=1</system-reminder>"),
+    computeSystemPromptHash("Rule A\n<system-reminder>time=2</system-reminder>"),
+  );
+  assert.notEqual(
+    computeSystemPromptHash("Rule A"),
+    computeSystemPromptHash("Rule B"),
+  );
+
+  const client = new DevinCloudClient({ token: "dummy", orgId: "org-sys", sessionStorePath: null });
+  let createCalls = 0;
+  client.connect = async () => {};
+  client.createSession = async () => {
+    createCalls += 1;
+    return {
+      sessionId: `sys_${createCalls}`,
+      configOptions: [{ configId: "devin_version", options: [{ value: "devin-opus-5-6-fast" }] }],
+    };
+  };
+  client.setSessionModel = async () => {};
+  client.archiveSession = async () => {};
+  client._sendChunkedPrompt = async ({ onText }) => {
+    onText?.("Reply 1");
+    return { text: "Reply 1", thought: "", stopReason: "end_turn", messageIds: new Set() };
+  };
+
+  const tools = [{ name: "Read", description: "Read", parameters: { type: "object", properties: {} } }];
+  const spec = resolveCloudModel("claude-opus-5.6-fast");
+  const basePrefix = "P".repeat(700);
+
+  // Turn 1
+  const r1 = await client.chatBridged({
+    model: spec,
+    canonical: {
+      system: `${basePrefix} mode=READONLY`,
+      messages: [{ role: "user", text: "Hi", images: [] }],
+      tools,
+      toolChoice: { mode: "auto", name: null },
+      sessionHint: "sys-drift",
+    },
+  });
+  assert.equal(r1.sessionId, "sys_1");
+
+  // Turn 2: only volatile <system-reminder> changed -> MUST still reuse sys_1
+  const r2 = await client.chatBridged({
+    model: spec,
+    canonical: {
+      system: `${basePrefix} mode=READONLY\n<system-reminder>clock=12:01</system-reminder>`,
+      messages: [
+        { role: "user", text: "Hi", images: [] },
+        { role: "assistant", text: "Reply 1", toolCalls: [] },
+        { role: "user", text: "Next", images: [] },
+      ],
+      tools,
+      toolChoice: { mode: "auto", name: null },
+      sessionHint: "sys-drift",
+    },
+  });
+  assert.equal(r2.reusedSession, true);
+  assert.equal(r2.sessionId, "sys_1");
+
+  // Turn 3: same byte length edit past byte 512 ("READONLY" -> "FULLACES") -> MUST rebuild session!
+  const r3 = await client.chatBridged({
+    model: spec,
+    canonical: {
+      system: `${basePrefix} mode=FULLACES`,
+      messages: [
+        { role: "user", text: "Hi", images: [] },
+        { role: "assistant", text: "Reply 1", toolCalls: [] },
+        { role: "user", text: "Next", images: [] },
+        { role: "assistant", text: "Reply 1", toolCalls: [] },
+        { role: "user", text: "Now edit", images: [] },
+      ],
+      tools,
+      toolChoice: { mode: "auto", name: null },
+      sessionHint: "sys-drift",
+    },
+  });
+  assert.equal(r3.reusedSession, false);
+  assert.equal(r3.sessionId, "sys_2");
+  assert.equal(createCalls, 2);
+  client.close();
+});
+
+test("v0.8.0: compactSchema & toolSpecHash preserve additionalProperties", () => {
+  const strictTool = {
+    name: "Patch",
+    description: "Patch object",
+    parameters: {
+      type: "object",
+      properties: { env: { type: "object", additionalProperties: { type: "string" } } },
+      additionalProperties: false,
+    },
+  };
+  const looseTool = {
+    ...strictTool,
+    parameters: {
+      type: "object",
+      properties: { env: { type: "object", additionalProperties: { type: "number" } } },
+      additionalProperties: true,
+    },
+  };
+  const compiled = compileFullPrompt({
+    system: "",
+    messages: [{ role: "user", text: "Hi", images: [] }],
+    tools: [strictTool],
+    toolChoice: { mode: "auto", name: null },
+  });
+  assert.equal(compiled.promptText.includes('"additionalProperties":false'), true);
+  assert.equal(compiled.promptText.includes('"additionalProperties":{"type":"string"}'), true);
+
+  const prev = buildDeclaredToolsMap([strictTool]);
+  const diff = diffDeclaredTools(prev, [looseTool]);
+  assert.equal(diff.addedOrUpdated.length, 1);
+  assert.equal(diff.addedOrUpdated[0].name, "Patch");
+});
+
+test("v0.8.0: Base64 images and documents reject oversized payloads before full decode and still sniff valid PNGs", () => {
+  // Valid 1x1 PNG header + body
+  const pngBytes = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  ]);
+  const validAnth = normalizeAnthropicRequest({
+    model: "claude-opus-5.6-fast",
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "image", source: { type: "base64", media_type: "image/jpeg", data: pngBytes.toString("base64") } },
+        ],
+      },
+    ],
+  });
+  assert.equal(validAnth.messages[0].images.length, 1);
+  assert.equal(validAnth.messages[0].images[0].mimeType, "image/png");
+  assert.equal(validAnth.messages[0].images[0].bytes, pngBytes.length);
+
+  // Oversized base64 document (> 256KB decoded) is rejected pre-decode cleanly
+  const hugeDocB64 = "A".repeat(400_000);
+  const bigDocAnth = normalizeAnthropicRequest({
+    model: "claude-opus-5.6-fast",
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "document", title: "huge.txt", source: { type: "base64", media_type: "text/plain", data: hugeDocB64 } },
+        ],
+      },
+    ],
+  });
+  assert.equal(bigDocAnth.messages[0].text.includes("[attached document omitted: huge.txt]"), true);
+
+  // Oversized base64 image (> 8 MiB decoded) is rejected pre-decode cleanly
+  const hugeImgB64 = pngBytes.toString("base64") + "A".repeat(12_000_000);
+  const bigImgOa = normalizeOpenAIRequest({
+    model: "claude-opus-5.6-fast",
+    messages: [
+      {
+        role: "user",
+        content: [{ type: "image_url", image_url: { url: `data:image/png;base64,${hugeImgB64}` } }],
+      },
+    ],
+  });
+  assert.equal(bigImgOa.messages[0].images.length, 0);
+  assert.equal(bigImgOa.messages[0].text.includes("[image omitted]"), true);
+});
+
+test("v0.8.0: thinking exposure respects auto/always/off, trace omits previews by default, and SSE cancel never throws", async () => {
+  const prevThinking = process.env.MAGPIE_DEVIN_CLOUD_THINKING;
+  const prevToken = process.env.MAGPIE_DEVIN_CLOUD_TOKEN;
+  const prevOrg = process.env.MAGPIE_DEVIN_CLOUD_ORG_ID;
+  const prevTraceDir = process.env.MAGPIE_DEVIN_CLOUD_TRACE_DIR;
+  const prevTraceContent = process.env.MAGPIE_DEVIN_CLOUD_TRACE_CONTENT;
+  const origChatBridged = DevinCloudClient.prototype.chatBridged;
+  const tmpTraceDir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-dc-trace-"));
+  try {
+    // 1) Pure policy checks
+    delete process.env.MAGPIE_DEVIN_CLOUD_THINKING;
+    assert.equal(shouldExposeThinking({ api: "anthropic", request: {} }), false);
+    assert.equal(shouldExposeThinking({ api: "anthropic", request: { thinking: { type: "enabled", budget_tokens: 1024 } } }), true);
+    assert.equal(shouldExposeThinking({ api: "anthropic", request: { thinking: { type: "disabled" } } }), false);
+    assert.equal(shouldExposeThinking({ api: "openai", request: {} }), false);
+    assert.equal(shouldExposeThinking({ api: "openai", request: { reasoning_effort: "high" } }), true);
+    assert.equal(shouldExposeThinking({ api: "openai", request: { reasoning_effort: "none" } }), false);
+
+    process.env.MAGPIE_DEVIN_CLOUD_THINKING = "off";
+    assert.equal(shouldExposeThinking({ api: "anthropic", request: { thinking: { type: "enabled" } } }), false);
+    process.env.MAGPIE_DEVIN_CLOUD_THINKING = "always";
+    assert.equal(shouldExposeThinking({ api: "anthropic", request: {} }), true);
+
+    // 2) End-to-end classicFetch: auto mode suppresses thinking unless requested,
+    //    and trace JSON omits plaintext previews unless MAGPIE_DEVIN_CLOUD_TRACE_CONTENT=1
+    delete process.env.MAGPIE_DEVIN_CLOUD_THINKING;
+    delete process.env.MAGPIE_DEVIN_CLOUD_TRACE_CONTENT;
+    process.env.MAGPIE_DEVIN_CLOUD_TOKEN = "test-tok-v080";
+    process.env.MAGPIE_DEVIN_CLOUD_ORG_ID = "test-org-v080";
+    process.env.MAGPIE_DEVIN_CLOUD_TRACE_DIR = tmpTraceDir;
+
+    DevinCloudClient.prototype.chatBridged = async function ({ onText, onThought, signal }) {
+      if (signal) {
+        return await new Promise((resolve, reject) => {
+          onThought?.("secret thought");
+          onText?.("partial");
+          const onAbort = () => reject(new Error("aborted"));
+          if (signal.aborted) return onAbort();
+          signal.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+      return {
+        text: "Visible answer",
+        thought: "Internal chain of thought",
+        toolCalls: [{ id: "tc_1", name: "Read", argumentsObj: { secret: "API_KEY_123" }, argumentsJson: '{"secret":"API_KEY_123"}' }],
+        stopReason: "end_turn",
+        sessionId: "s_mock",
+        reusedSession: false,
+      };
+    };
+
+    // Without `thinking` in request -> no thinking block returned & trace has no plaintext
+    const rNoThink = await classicFetch("https://app.devin.ai/api/v1/messages", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "claude-opus-5.6-fast",
+        messages: [{ role: "user", content: "SUPER_SENSITIVE_USER_PROMPT" }],
+      }),
+    });
+    assert.equal(rNoThink.status, 200);
+    const bodyNoThink = await rNoThink.json();
+    assert.equal(bodyNoThink.content.some((b) => b.type === "thinking"), false);
+
+    const traceFiles = fs.readdirSync(tmpTraceDir);
+    assert.equal(traceFiles.length, 1);
+    const traceRaw = fs.readFileSync(path.join(tmpTraceDir, traceFiles[0]), "utf8");
+    assert.equal(traceRaw.includes("SUPER_SENSITIVE_USER_PROMPT"), false);
+    assert.equal(traceRaw.includes("API_KEY_123"), false);
+
+    // With `thinking: { type: "enabled" }` -> thinking block IS returned
+    const rWithThink = await classicFetch("https://app.devin.ai/api/v1/messages", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "claude-opus-5.6-fast",
+        thinking: { type: "enabled", budget_tokens: 2048 },
+        messages: [{ role: "user", content: "Explain" }],
+      }),
+    });
+    const bodyWithThink = await rWithThink.json();
+    assert.equal(bodyWithThink.content.some((b) => b.type === "thinking"), true);
+
+    // 3) Cancelling SSE stream mid-flight must NOT throw ERR_INVALID_STATE
+    const sseRes = await classicFetch("https://app.devin.ai/api/v1/messages", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "claude-opus-5.6-fast",
+        stream: true,
+        thinking: { type: "enabled", budget_tokens: 2048 },
+        messages: [{ role: "user", content: "Stream and cancel" }],
+      }),
+    });
+    const reader = sseRes.body.getReader();
+    const firstChunk = await reader.read();
+    assert.equal(firstChunk.done, false);
+    await reader.cancel();
+    // Wait a tick for catch/finally inside ReadableStream start() to settle cleanly
+    await new Promise((r) => setTimeout(r, 30));
+  } finally {
+    DevinCloudClient.prototype.chatBridged = origChatBridged;
+    if (prevThinking === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_THINKING;
+    else process.env.MAGPIE_DEVIN_CLOUD_THINKING = prevThinking;
+    if (prevToken === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_TOKEN;
+    else process.env.MAGPIE_DEVIN_CLOUD_TOKEN = prevToken;
+    if (prevOrg === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_ORG_ID;
+    else process.env.MAGPIE_DEVIN_CLOUD_ORG_ID = prevOrg;
+    if (prevTraceDir === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_TRACE_DIR;
+    else process.env.MAGPIE_DEVIN_CLOUD_TRACE_DIR = prevTraceDir;
+    if (prevTraceContent === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_TRACE_CONTENT;
+    else process.env.MAGPIE_DEVIN_CLOUD_TRACE_CONTENT = prevTraceContent;
+    fs.rmSync(tmpTraceDir, { recursive: true, force: true });
+  }
 });

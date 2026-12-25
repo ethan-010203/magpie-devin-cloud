@@ -55,6 +55,7 @@ const COMPACT_TOOLS_BYTE_THRESHOLD = 16_000;
 const CHUNK_WRAPPER_OVERHEAD_BYTES = 240;
 
 const MAX_EMBEDDED_IMAGE_TOTAL_BYTES = 8 * 1024 * 1024; // 8 MiB (server cap ~11 MiB)
+const MAX_SINGLE_IMAGE_BYTES = MAX_EMBEDDED_IMAGE_TOTAL_BYTES;
 const MAX_EMBEDDED_IMAGES_PER_PROMPT = 8;
 
 const SESSION_HEADERS = [
@@ -101,6 +102,10 @@ export function resolveTraceDir() {
   }
   _traceDirCache = { checkedAt: now, dir };
   return dir;
+}
+
+export function traceContentEnabled() {
+  return process.env.MAGPIE_DEVIN_CLOUD_TRACE_CONTENT === "1";
 }
 
 export function createTraceContext(requestId) {
@@ -321,47 +326,75 @@ function detectImageMimeFromBytes(buf, fallbackMime = "") {
   return SUPPORTED_IMAGE_MIME_TYPES.has(normalized) ? normalized : "";
 }
 
-function parseDataUrlImage(url) {
-  if (typeof url !== "string") return null;
-  const match = url.match(/^data:([^;,\s]+);base64,([\s\S]+)$/i);
-  if (!match) return null;
-  const declared = match[1].toLowerCase();
-  const base64 = match[2].replace(/\s+/g, "");
+function inspectBase64Size(raw, maxBytes) {
+  if (typeof raw !== "string" || !raw) return null;
+  const maxEncodedChars = Math.ceil((maxBytes * 4) / 3) + 4;
+  let nonWs = 0;
+  let last1 = 0;
+  let last2 = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const c = raw.charCodeAt(i);
+    if (c === 32 || c === 10 || c === 13 || c === 9 || c === 12 || c === 11) {
+      if (i - nonWs > maxEncodedChars) return null;
+      continue;
+    }
+    nonWs += 1;
+    if (nonWs > maxEncodedChars) return null;
+    last2 = last1;
+    last1 = c;
+  }
+  if (nonWs === 0) return null;
+  let padding = 0;
+  if (last1 === 61) padding += 1;
+  if (last2 === 61) padding += 1;
+  const estimatedBytes = Math.max(0, Math.floor((nonWs * 3) / 4) - padding);
+  if (estimatedBytes <= 0 || estimatedBytes > maxBytes) return null;
+  return { nonWsLen: nonWs, estimatedBytes };
+}
+
+function parseBase64ImagePayload(rawPayload, fallbackMime) {
+  const stats = inspectBase64Size(rawPayload, MAX_SINGLE_IMAGE_BYTES);
+  if (!stats) return null;
+  const base64 = /\s/.test(rawPayload) ? rawPayload.replace(/\s+/g, "") : rawPayload;
   if (!base64) return null;
-  let buf;
+  // Decode ONLY the first 16 base64 chars (12 bytes) for magic-byte MIME sniffing
+  // instead of decoding multi-megabyte image payloads into memory.
+  let headBuf;
   try {
-    buf = Buffer.from(base64, "base64");
+    headBuf = Buffer.from(base64.slice(0, 16), "base64");
   } catch {
     return null;
   }
-  if (!buf.length) return null;
-  const mimeType = detectImageMimeFromBytes(buf, declared);
+  if (!headBuf.length) return null;
+  const mimeType = detectImageMimeFromBytes(headBuf, fallbackMime);
   if (!mimeType) return null;
-  return { mimeType, data: base64, bytes: buf.length };
+  return { mimeType, data: base64, bytes: stats.estimatedBytes };
+}
+
+function parseDataUrlImage(url) {
+  if (typeof url !== "string" || !url.startsWith("data:")) return null;
+  const comma = url.indexOf(",");
+  if (comma <= 5) return null;
+  const header = url.slice(5, comma);
+  const match = header.match(/^([^;,\s]+);base64$/i);
+  if (!match) return null;
+  const declared = match[1].toLowerCase();
+  const payload = url.slice(comma + 1);
+  return parseBase64ImagePayload(payload, declared);
 }
 
 function parseBase64Image(rawData, fallbackMime) {
   if (!rawData) return null;
   if (typeof rawData === "string") {
     if (rawData.startsWith("data:")) return parseDataUrlImage(rawData);
-    const base64 = rawData.replace(/\s+/g, "");
-    if (!base64) return null;
-    let buf;
-    try {
-      buf = Buffer.from(base64, "base64");
-    } catch {
-      return null;
-    }
-    if (!buf.length) return null;
-    const mimeType = detectImageMimeFromBytes(buf, fallbackMime);
-    if (!mimeType) return null;
-    return { mimeType, data: base64, bytes: buf.length };
+    return parseBase64ImagePayload(rawData, fallbackMime);
   }
   if (rawData instanceof Uint8Array || Buffer.isBuffer(rawData)) {
-    const buf = Buffer.from(rawData);
-    if (!buf.length) return null;
-    const mimeType = detectImageMimeFromBytes(buf, fallbackMime);
+    if (!rawData.byteLength || rawData.byteLength > MAX_SINGLE_IMAGE_BYTES) return null;
+    const head = rawData.subarray(0, 12);
+    const mimeType = detectImageMimeFromBytes(head, fallbackMime);
     if (!mimeType) return null;
+    const buf = Buffer.isBuffer(rawData) ? rawData : Buffer.from(rawData.buffer, rawData.byteOffset, rawData.byteLength);
     return { mimeType, data: buf.toString("base64"), bytes: buf.length };
   }
   return null;
@@ -572,13 +605,17 @@ function extractAnthropicDocumentText(block) {
     typeof source.data === "string" &&
     (mediaType.startsWith("text/") || mediaType === "application/json" || mediaType === "application/xml")
   ) {
-    try {
-      const buf = Buffer.from(source.data.replace(/\s+/g, ""), "base64");
-      if (buf.length > 0 && buf.length <= MAX_INLINE_DOCUMENT_BYTES) {
-        return `[attached document: ${label}]\n${buf.toString("utf8")}\n[/attached document]`;
+    const stats = inspectBase64Size(source.data, MAX_INLINE_DOCUMENT_BYTES);
+    if (stats) {
+      try {
+        const cleaned = /\s/.test(source.data) ? source.data.replace(/\s+/g, "") : source.data;
+        const buf = Buffer.from(cleaned, "base64");
+        if (buf.length > 0 && buf.length <= MAX_INLINE_DOCUMENT_BYTES) {
+          return `[attached document: ${label}]\n${buf.toString("utf8")}\n[/attached document]`;
+        }
+      } catch {
+        // Fall through to omitted placeholder.
       }
-    } catch {
-      // Fall through to omitted placeholder.
     }
   }
   return `[attached document omitted: ${label}]`;
@@ -858,6 +895,18 @@ export function normalizeAiSdkRequest(options, sessionHint = "") {
 
 // ---- Fingerprinting, tool diffing & prompt formatting ----------------------
 
+export function computeSystemPromptHash(systemText) {
+  // Strip volatile <system-reminder>...</system-reminder> blocks that coding
+  // agents may refresh turn-to-turn so genuine system-instruction edits
+  // (e.g. CLAUDE.md, mode switches, policy changes) are reliably detected via
+  // full SHA-256 without false-evicting active sessions.
+  const normalized = String(systemText || "")
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return sha256(normalized);
+}
+
 export function computeMessageHash(msg) {
   if (msg.role === "assistant") {
     const calls = (msg.toolCalls || []).map((c) => `${c.id}|${c.name}|${canonicalToolArgsString(c)}`);
@@ -922,7 +971,6 @@ function compactSchema(node, maxDescChars = 0) {
       k === "$schema" ||
       k === "$id" ||
       k === "$comment" ||
-      k === "additionalProperties" ||
       k === "title" ||
       k === "examples"
     ) {

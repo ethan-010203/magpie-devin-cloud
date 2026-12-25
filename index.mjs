@@ -1,18 +1,18 @@
 // Magpie provider plugin: Devin Cloud models.
 //
-// Signs in to Devin with browser OAuth (PKCE) — or reuses a Devin sign-in
-// already stored by Magpie's community Devin plugin — and serves Devin Cloud
-// models through the Devin Cloud ACP WebSocket with:
-//   - accurate model context/output limits & native Anthropic route for Claude
+// Signs in to Devin with browser OAuth (PKCE) under the `devin-cloud` provider
+// and serves Devin Cloud models through the Devin Cloud ACP WebSocket with:
+//   - preset/inferred model context & output limits & native Anthropic route for Claude
 //   - dynamic model catalog discovery from Devin Cloud configOptions
 //   - native multimodal image input via ACP prompt image blocks
-//   - per-conversation cloud session reuse, disk persistence across restarts,
-//     reusable plain worker session, incremental tool diffs, and zero-truncation
-//     chunked delivery
+//   - per-conversation cloud session reuse, account-scoped disk persistence across
+//     restarts, reusable plain worker session, incremental tool diffs, and
+//     zero-truncation chunked delivery
 //   - WebSocket session heartbeats & SSE keepalive pings
 //   - structured local tool-call bridging, /messages/count_tokens & usage estimation
 
 import {
+  ACP_URL,
   CLOUD_MODELS,
   DevinCloudClient,
   classifyErrorStatus,
@@ -33,10 +33,10 @@ import {
   normalizeOpenAIRequest,
   sha256,
   toolsEnabled,
+  traceContentEnabled,
 } from "./tool-bridge.mjs";
 
 const PROVIDER_ID = "devin-cloud";
-const LEGACY_INTEGRATION_ID = "devin";
 const SSE_KEEPALIVE_MS = 10_000;
 
 let pluginContext = null;
@@ -76,13 +76,11 @@ async function resolveCredential(ctx = pluginContext) {
   let metadata = { ...fileMeta };
 
   if (!key) {
-    for (const integrationID of [PROVIDER_ID, LEGACY_INTEGRATION_ID]) {
-      const auth = await credentialFromIntegration(ctx, integrationID);
-      if (!auth) continue;
+    const auth = await credentialFromIntegration(ctx, PROVIDER_ID);
+    if (auth) {
       key = auth.key;
       metadata = { ...fileMeta, ...auth.metadata };
       if (auth.metadata.orgId) orgId = auth.metadata.orgId;
-      break;
     }
   }
 
@@ -120,16 +118,81 @@ function invalidateClient() {
 }
 
 function getClient(credential) {
-  const key = `${credential.orgId}\u0000${credential.key}`;
+  const url = process.env.MAGPIE_DEVIN_CLOUD_URL || ACP_URL;
+  const key = `${credential.orgId}\u0000${credential.key}\u0000${url}`;
   if (!activeClient || activeClientKey !== key) {
     invalidateClient();
     activeClient = new DevinCloudClient({
       token: credential.key,
       orgId: credential.orgId,
+      url,
     });
     activeClientKey = key;
   }
   return activeClient;
+}
+
+export function thinkingExposureMode() {
+  const raw = String(process.env.MAGPIE_DEVIN_CLOUD_THINKING || "auto").trim().toLowerCase();
+  if (raw === "0" || raw === "false" || raw === "off" || raw === "never") return "off";
+  if (raw === "1" || raw === "true" || raw === "always" || raw === "on") return "always";
+  return "auto";
+}
+
+export function shouldExposeThinking({ api, request } = {}) {
+  const mode = thinkingExposureMode();
+  if (mode === "off") return false;
+  if (mode === "always") return true;
+
+  if (api === "anthropic") {
+    const thinking = request?.thinking;
+    if (thinking === true) return true;
+    if (thinking && typeof thinking === "object") {
+      const type = String(thinking.type || "").toLowerCase();
+      if (type === "disabled" || type === "none" || type === "off") return false;
+      if (type === "enabled" || type === "adaptive") return true;
+      return Number(thinking.budget_tokens) > 0;
+    }
+    return false;
+  }
+
+  if (api === "openai") {
+    if (request?.include_reasoning === false) return false;
+    const effort = String(request?.reasoning_effort || "").trim().toLowerCase();
+    if (effort === "none" || effort === "off" || effort === "disabled") return false;
+    if (request?.include_reasoning === true) return true;
+    if (effort) return true;
+    const reasoning = request?.reasoning;
+    if (reasoning === true) return true;
+    if (reasoning && typeof reasoning === "object") {
+      if (reasoning.enabled === false) return false;
+      const rEffort = String(reasoning.effort || "").trim().toLowerCase();
+      if (rEffort === "none" || rEffort === "off" || rEffort === "disabled") return false;
+      return reasoning.enabled === true || Boolean(rEffort);
+    }
+    return false;
+  }
+
+  if (api === "aisdk") {
+    const po = request?.providerOptions;
+    if (!po || typeof po !== "object") return false;
+    const anthThinking = po.anthropic?.thinking;
+    if (anthThinking === true) return true;
+    if (anthThinking && typeof anthThinking === "object") {
+      const type = String(anthThinking.type || "").toLowerCase();
+      if (type === "enabled" || type === "adaptive") return true;
+      if (type !== "disabled" && Number(anthThinking.budgetTokens ?? anthThinking.budget_tokens) > 0) {
+        return true;
+      }
+    }
+    const oaiEffort = String(po.openai?.reasoningEffort || "").trim().toLowerCase();
+    if (oaiEffort && oaiEffort !== "none" && oaiEffort !== "off") return true;
+    const dcThinking = po["devin-cloud"]?.thinking ?? po.devinCloud?.thinking;
+    if (dcThinking === true || dcThinking === "enabled" || dcThinking?.type === "enabled") return true;
+    return false;
+  }
+
+  return false;
 }
 
 function timeoutMs() {
@@ -238,6 +301,7 @@ function createCloudLanguageModel(modelID) {
       const client = getClient(credential);
       const canonical = normalizeAiSdkRequest(options);
       const estInput = estimateCanonicalInputTokens(canonical);
+      const exposeThinking = shouldExposeThinking({ api: "aisdk", request: options });
       const result = await client.chatBridged({
         model: spec,
         canonical,
@@ -246,7 +310,7 @@ function createCloudLanguageModel(modelID) {
         archive: archiveEnabled(),
       });
       const content = [];
-      if (result.thought) {
+      if (exposeThinking && result.thought) {
         content.push({ type: "reasoning", text: result.thought });
       }
       if (result.text) {
@@ -281,31 +345,51 @@ function createCloudLanguageModel(modelID) {
         else options.abortSignal.addEventListener("abort", forwardAbort, { once: true });
       }
 
+      const exposeThinking = shouldExposeThinking({ api: "aisdk", request: options });
+      let closed = false;
       const stream = new ReadableStream({
         start: async (ctl) => {
-          ctl.enqueue({ type: "stream-start", warnings: [] });
+          const safeEnqueue = (chunk) => {
+            if (closed) return;
+            try {
+              ctl.enqueue(chunk);
+            } catch {
+              closed = true;
+            }
+          };
+          const safeClose = () => {
+            if (closed) return;
+            closed = true;
+            try {
+              ctl.close();
+            } catch {
+              // Stream may already be closed/cancelled by the consumer.
+            }
+          };
+
+          safeEnqueue({ type: "stream-start", warnings: [] });
           let textOpen = false;
           let reasoningOpen = false;
           const openReasoning = () => {
             if (reasoningOpen) return;
             reasoningOpen = true;
-            ctl.enqueue({ type: "reasoning-start", id: "r1" });
+            safeEnqueue({ type: "reasoning-start", id: "r1" });
           };
           const closeReasoning = () => {
             if (!reasoningOpen) return;
             reasoningOpen = false;
-            ctl.enqueue({ type: "reasoning-end", id: "r1" });
+            safeEnqueue({ type: "reasoning-end", id: "r1" });
           };
           const openText = () => {
             closeReasoning();
             if (textOpen) return;
             textOpen = true;
-            ctl.enqueue({ type: "text-start", id: "t1" });
+            safeEnqueue({ type: "text-start", id: "t1" });
           };
           const closeText = () => {
             if (!textOpen) return;
             textOpen = false;
-            ctl.enqueue({ type: "text-end", id: "t1" });
+            safeEnqueue({ type: "text-end", id: "t1" });
           };
 
           try {
@@ -319,31 +403,33 @@ function createCloudLanguageModel(modelID) {
               signal: controller.signal,
               timeoutMs: timeoutMs(),
               archive: archiveEnabled(),
-              onThought: (delta) => {
-                if (!delta) return;
-                openReasoning();
-                ctl.enqueue({ type: "reasoning-delta", id: "r1", delta });
-              },
+              onThought: exposeThinking
+                ? (delta) => {
+                    if (!delta) return;
+                    openReasoning();
+                    safeEnqueue({ type: "reasoning-delta", id: "r1", delta });
+                  }
+                : null,
               onText: (delta) => {
                 if (!delta) return;
                 openText();
-                ctl.enqueue({ type: "text-delta", id: "t1", delta });
+                safeEnqueue({ type: "text-delta", id: "t1", delta });
               },
               onToolCall: (call) => {
                 closeReasoning();
                 closeText();
-                ctl.enqueue({
+                safeEnqueue({
                   type: "tool-input-start",
                   id: call.id,
                   toolName: call.name,
                 });
-                ctl.enqueue({
+                safeEnqueue({
                   type: "tool-input-delta",
                   id: call.id,
                   delta: call.argumentsJson,
                 });
-                ctl.enqueue({ type: "tool-input-end", id: call.id });
-                ctl.enqueue({
+                safeEnqueue({ type: "tool-input-end", id: call.id });
+                safeEnqueue({
                   type: "tool-call",
                   toolCallId: call.id,
                   toolName: call.name,
@@ -355,7 +441,7 @@ function createCloudLanguageModel(modelID) {
             closeText();
             const hasToolCalls = result.toolCalls.length > 0;
             const estOutput = estimateOutputTokens(result);
-            ctl.enqueue({
+            safeEnqueue({
               type: "finish",
               finishReason: {
                 unified: unifiedFinish(result.stopReason, hasToolCalls),
@@ -363,18 +449,21 @@ function createCloudLanguageModel(modelID) {
               },
               usage: aiSdkUsage(estInput, estOutput),
             });
-            ctl.close();
+            safeClose();
           } catch (error) {
-            ctl.enqueue({
-              type: "error",
-              error: error instanceof Error ? error : new Error(String(error)),
-            });
-            ctl.close();
+            if (!closed) {
+              safeEnqueue({
+                type: "error",
+                error: error instanceof Error ? error : new Error(String(error)),
+              });
+            }
+            safeClose();
           } finally {
             options.abortSignal?.removeEventListener("abort", forwardAbort);
           }
         },
         cancel() {
+          closed = true;
           controller.abort();
         },
       });
@@ -386,16 +475,11 @@ function createCloudLanguageModel(modelID) {
 
 async function refreshConnection(ctx) {
   currentConnection = undefined;
-  for (const integrationID of [PROVIDER_ID, LEGACY_INTEGRATION_ID]) {
-    try {
-      const connection = await ctx.integration.connection.active(integrationID);
-      if (connection) {
-        currentConnection = connection;
-        break;
-      }
-    } catch {
-      // Try the next integration id.
-    }
+  try {
+    const connection = await ctx.integration.connection.active(PROVIDER_ID);
+    if (connection) currentConnection = connection;
+  } catch {
+    // No active devin-cloud connection yet.
   }
   try {
     await ctx.provider.reload?.();
@@ -564,6 +648,10 @@ export async function classicFetch(input, init = {}) {
     ? normalizeAnthropicRequest(chat, sessionHint)
     : normalizeOpenAIRequest(chat, sessionHint);
   const estInputTokens = estimateUsageEnabled() ? estimateCanonicalInputTokens(canonical) : 0;
+  const exposeThinking = shouldExposeThinking({
+    api: isAnthropic ? "anthropic" : "openai",
+    request: chat,
+  });
   const stream = chat?.stream === true;
   const signal =
     init.signal instanceof AbortSignal
@@ -604,6 +692,7 @@ export async function classicFetch(input, init = {}) {
       requestedModel: chat?.model || "",
       resolvedModel: model.value,
       stream,
+      exposeThinking,
       sessionHint,
       headersPresent: extractSafeHeaderNames(init.headers, input instanceof Request ? input.headers : undefined),
       rawSystemBytes,
@@ -618,7 +707,10 @@ export async function classicFetch(input, init = {}) {
       roleCounts,
       imagesCount,
       estInputTokens,
-      lastUserPreview: String(lastUser?.text || "").slice(0, 300),
+      lastUserChars: String(lastUser?.text || "").length,
+      ...(traceContentEnabled()
+        ? { lastUserPreview: String(lastUser?.text || "").slice(0, 300) }
+        : {}),
     };
   }
 
@@ -637,11 +729,13 @@ export async function classicFetch(input, init = {}) {
       if (trace) {
         trace.layer4_outbound = {
           emittedTextChars: (result.text || "").length,
-          emittedThoughtChars: (result.thought || "").length,
+          emittedThoughtChars: exposeThinking ? (result.thought || "").length : 0,
           toolCalls: result.toolCalls.map((tc) => ({
             name: tc.name,
             argsBytes: Buffer.byteLength(tc.argumentsJson || "", "utf8"),
-            argsPreview: String(tc.argumentsJson || "").slice(0, 200),
+            ...(traceContentEnabled()
+              ? { argsPreview: String(tc.argumentsJson || "").slice(0, 200) }
+              : {}),
           })),
           finishReason: isAnthropic
             ? anthropicFinish(result.stopReason, hasToolCalls)
@@ -652,7 +746,7 @@ export async function classicFetch(input, init = {}) {
       }
       if (isAnthropic) {
         const content = [];
-        if (result.thought) {
+        if (exposeThinking && result.thought) {
           content.push({
             type: "thinking",
             thinking: result.thought,
@@ -683,7 +777,7 @@ export async function classicFetch(input, init = {}) {
         role: "assistant",
         content: result.text || (hasToolCalls ? null : ""),
       };
-      if (result.thought) {
+      if (exposeThinking && result.thought) {
         message.reasoning_content = result.thought;
       }
       if (hasToolCalls) {
@@ -731,10 +825,10 @@ export async function classicFetch(input, init = {}) {
     else signal.addEventListener("abort", forwardAbort, { once: true });
   }
   const encoder = new TextEncoder();
+  let closed = false;
   const responseStream = new ReadableStream({
     start: async (controller) => {
       let lastWriteAt = Date.now();
-      let closed = false;
       const safeEnqueue = (str) => {
         if (closed) return;
         try {
@@ -742,6 +836,15 @@ export async function classicFetch(input, init = {}) {
           lastWriteAt = Date.now();
         } catch {
           closed = true;
+        }
+      };
+      const safeClose = () => {
+        if (closed) return;
+        closed = true;
+        try {
+          controller.close();
+        } catch {
+          // Stream may already be closed/cancelled by the client.
         }
       };
       const send = (event, data) => {
@@ -820,36 +923,38 @@ export async function classicFetch(input, init = {}) {
           timeoutMs: timeoutMs(),
           archive: archiveEnabled(),
           trace,
-          onThought: (delta) => {
-            if (!delta) return;
-            if (isAnthropic) {
-              closeAnthropicText();
-              if (!openAnthropicThinking) {
-                blockIndex += 1;
-                openAnthropicThinking = true;
-                currentThinkingText = "";
-                send("content_block_start", {
-                  type: "content_block_start",
-                  index: blockIndex,
-                  content_block: { type: "thinking", thinking: "" },
-                });
+          onThought: exposeThinking
+            ? (delta) => {
+                if (!delta) return;
+                if (isAnthropic) {
+                  closeAnthropicText();
+                  if (!openAnthropicThinking) {
+                    blockIndex += 1;
+                    openAnthropicThinking = true;
+                    currentThinkingText = "";
+                    send("content_block_start", {
+                      type: "content_block_start",
+                      index: blockIndex,
+                      content_block: { type: "thinking", thinking: "" },
+                    });
+                  }
+                  currentThinkingText += delta;
+                  send("content_block_delta", {
+                    type: "content_block_delta",
+                    index: blockIndex,
+                    delta: { type: "thinking_delta", thinking: delta },
+                  });
+                } else {
+                  send("", {
+                    id: requestId,
+                    object: "chat.completion.chunk",
+                    created: createdAt,
+                    model: chat.model || model.id,
+                    choices: [{ index: 0, delta: { reasoning_content: delta }, finish_reason: null }],
+                  });
+                }
               }
-              currentThinkingText += delta;
-              send("content_block_delta", {
-                type: "content_block_delta",
-                index: blockIndex,
-                delta: { type: "thinking_delta", thinking: delta },
-              });
-            } else {
-              send("", {
-                id: requestId,
-                object: "chat.completion.chunk",
-                created: createdAt,
-                model: chat.model || model.id,
-                choices: [{ index: 0, delta: { reasoning_content: delta }, finish_reason: null }],
-              });
-            }
-          },
+            : null,
           onText: (delta) => {
             if (!delta) return;
             if (isAnthropic) {
@@ -940,11 +1045,13 @@ export async function classicFetch(input, init = {}) {
         if (trace) {
           trace.layer4_outbound = {
             emittedTextChars: (result.text || "").length,
-            emittedThoughtChars: (result.thought || "").length,
+            emittedThoughtChars: exposeThinking ? (result.thought || "").length : 0,
             toolCalls: result.toolCalls.map((tc) => ({
               name: tc.name,
               argsBytes: Buffer.byteLength(tc.argumentsJson || "", "utf8"),
-              argsPreview: String(tc.argumentsJson || "").slice(0, 200),
+              ...(traceContentEnabled()
+                ? { argsPreview: String(tc.argumentsJson || "").slice(0, 200) }
+                : {}),
             })),
             finishReason: isAnthropic
               ? anthropicFinish(result.stopReason, hasToolCalls)
@@ -986,8 +1093,7 @@ export async function classicFetch(input, init = {}) {
           });
           safeEnqueue("data: [DONE]\n\n");
         }
-        closed = true;
-        controller.close();
+        safeClose();
       } catch (error) {
         const message = error?.message || String(error);
         const status = classifyErrorStatus(error);
@@ -995,25 +1101,27 @@ export async function classicFetch(input, init = {}) {
           trace.layer4_outbound = { error: message, httpStatus: status };
           flushTraceContext(trace);
         }
-        if (isAnthropic) {
-          send("error", {
-            type: "error",
-            error: { type: anthropicErrorType(status), message },
-          });
-        } else {
-          safeEnqueue(
-            `data: ${JSON.stringify({ error: { message, type: "devin_cloud_error", code: status } })}\n\n`,
-          );
-          safeEnqueue("data: [DONE]\n\n");
+        if (!closed) {
+          if (isAnthropic) {
+            send("error", {
+              type: "error",
+              error: { type: anthropicErrorType(status), message },
+            });
+          } else {
+            safeEnqueue(
+              `data: ${JSON.stringify({ error: { message, type: "devin_cloud_error", code: status } })}\n\n`,
+            );
+            safeEnqueue("data: [DONE]\n\n");
+          }
         }
-        closed = true;
-        controller.close();
+        safeClose();
       } finally {
         clearInterval(keepaliveTimer);
         signal?.removeEventListener("abort", forwardAbort);
       }
     },
     cancel() {
+      closed = true;
       abortController.abort();
     },
   });
@@ -1195,8 +1303,7 @@ export default {
           for await (const event of ctx.event.subscribe()) {
             if (
               event?.type === "credential.switched" &&
-              (event?.data?.integrationID === LEGACY_INTEGRATION_ID ||
-                event?.data?.integrationID === PROVIDER_ID)
+              event?.data?.integrationID === PROVIDER_ID
             ) {
               invalidateClient();
               await refreshConnection(ctx);
