@@ -87,7 +87,7 @@ magpie quota devin-cloud
 
 - `MAGPIE_DEVIN_CLOUD_TOKEN` / `MAGPIE_DEVIN_CLOUD_ORG_ID`：显式覆盖登录凭据与组织 ID（设置 `MAGPIE_DEVIN_CLOUD_TOKEN` 时必须同时提供 `MAGPIE_DEVIN_CLOUD_ORG_ID`，不会静默混用本机已存账号的 `orgId`）。
 - `MAGPIE_DEVIN_CLOUD_URL`：覆盖 ACP WebSocket 端点地址。
-- `MAGPIE_DEVIN_CLOUD_CWD`：覆盖 ACP `session/new` 与 `session/resume` 使用的绝对工作目录，默认使用插件进程当前目录。
+- `MAGPIE_DEVIN_CLOUD_CWD`：覆盖 ACP `session/new` 与 `session/resume` 使用的绝对工作目录（默认 `"/"`，不向云端或本地缓存泄露本机真实目录路径）。
 - `MAGPIE_DEVIN_CLOUD_TOOLS=0`：关闭工具调用桥接（退回纯文本模式）。
 - `MAGPIE_DEVIN_CLOUD_COMPACT_TOOLS=0`：关闭大工具集描述精简。
 - `MAGPIE_DEVIN_CLOUD_FILTER_SYSTEM_PROMPT=0`：关闭精确系统提示词过滤闸门。

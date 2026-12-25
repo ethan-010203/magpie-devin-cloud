@@ -535,8 +535,12 @@ function defaultTurnTimeoutMs() {
 }
 
 function resolveSessionCwd(value = "") {
-  const raw = String(value || process.env.MAGPIE_DEVIN_CLOUD_CWD || process.cwd()).trim();
-  return path.resolve(raw || process.cwd());
+  const raw = String(value || process.env.MAGPIE_DEVIN_CLOUD_CWD || "").trim();
+  // Default to "/" (valid POSIX absolute path for Devin's cloud Linux sandbox)
+  // so local user home directories / process.cwd() are never leaked to Devin
+  // Cloud or persisted to disk unless MAGPIE_DEVIN_CLOUD_CWD is explicitly set.
+  if (!raw) return "/";
+  return path.resolve(raw);
 }
 
 function isTransientSocketError(error) {
@@ -1855,6 +1859,8 @@ export class DevinCloudClient {
       let resuming = false;
       let sawPostResumeActivity = false;
       let replaying = false;
+      let turnUserMessageId = "";
+      let sawCurrentTurnBoundaryInReplay = false;
       const MAX_MIDSTREAM_RESUME_ATTEMPTS = 2;
       const messages = new Map();
       const thoughts = new Map();
@@ -1984,6 +1990,40 @@ export class DevinCloudClient {
 
       const flushReplay = () => {
         let matched = false;
+        let sawActiveTurn = sawCurrentTurnBoundaryInReplay;
+
+        // Process replayed thoughts first so a turn that disconnected after
+        // emitting thoughts (before any visible text) establishes the active
+        // turn boundary and does NOT drop the newly completed answer text!
+        for (const [thoughtId, replay] of replayThoughts) {
+          const piece = replay.text;
+          if (!piece) continue;
+          const state = thoughts.get(thoughtId);
+          let delta = "";
+          if (state?.emitted && piece.startsWith(state.emitted)) {
+            delta = piece.slice(state.emitted.length);
+            sawActiveTurn = true;
+          } else if (!state?.emitted && allThought && piece.startsWith(allThought)) {
+            delta = piece.slice(allThought.length);
+            sawActiveTurn = true;
+          } else if (sawActiveTurn && !state?.emitted) {
+            delta = piece;
+          } else {
+            continue;
+          }
+          const nextState = state || { emitted: "" };
+          nextState.emitted = piece;
+          thoughts.set(thoughtId, nextState);
+          if (replay.rawId) turnMessageIds.add(replay.rawId);
+          started = true;
+          matched = true;
+          if (delta) emitThoughtDelta(delta);
+        }
+
+        // Process replayed assistant messages in chronological order: once the
+        // active turn boundary is matched (by user message ID, prior thought,
+        // or prefix match), any subsequent brand-new message in the same turn
+        // is also emitted cleanly instead of being dropped.
         for (const [messageId, replay] of replayMessages) {
           const piece = replay.text;
           if (!piece) continue;
@@ -1991,8 +2031,12 @@ export class DevinCloudClient {
           let delta = "";
           if (state?.emitted && piece.startsWith(state.emitted)) {
             delta = piece.slice(state.emitted.length);
+            sawActiveTurn = true;
           } else if (!state?.emitted && allText && piece.startsWith(allText)) {
             delta = piece.slice(allText.length);
+            sawActiveTurn = true;
+          } else if (sawActiveTurn && !state?.emitted) {
+            delta = piece;
           } else {
             continue;
           }
@@ -2005,26 +2049,7 @@ export class DevinCloudClient {
           matched = true;
           if (delta) emitDelta(messageId, delta);
         }
-        for (const [thoughtId, replay] of replayThoughts) {
-          const piece = replay.text;
-          if (!piece) continue;
-          const state = thoughts.get(thoughtId);
-          let delta = "";
-          if (state?.emitted && piece.startsWith(state.emitted)) {
-            delta = piece.slice(state.emitted.length);
-          } else if (!state?.emitted && allThought && piece.startsWith(allThought)) {
-            delta = piece.slice(allThought.length);
-          } else {
-            continue;
-          }
-          const nextState = state || { emitted: "" };
-          nextState.emitted = piece;
-          thoughts.set(thoughtId, nextState);
-          if (replay.rawId) turnMessageIds.add(replay.rawId);
-          started = true;
-          matched = true;
-          if (delta) emitThoughtDelta(delta);
-        }
+
         replayMessages.clear();
         replayThoughts.clear();
         if (matched) {
@@ -2168,6 +2193,7 @@ export class DevinCloudClient {
         const hasEmittedContent = Boolean(gotMessage || allText || allThought);
         if (
           settled ||
+          resuming ||
           (nativeMcp && nativeCalls.length > 0) ||
           !hasEmittedContent ||
           resumeAttempts >= MAX_MIDSTREAM_RESUME_ATTEMPTS ||
@@ -2180,6 +2206,7 @@ export class DevinCloudClient {
         resuming = true;
         sawPostResumeActivity = false;
         replaying = false;
+        sawCurrentTurnBoundaryInReplay = false;
         replayMessages.clear();
         replayThoughts.clear();
         promptRpcHandle = null;
@@ -2204,7 +2231,6 @@ export class DevinCloudClient {
             );
             const resumeRes = await resumeSession();
             if (settled || signal?.aborted || this.closedByUser) return;
-            resuming = false;
             promptAccepted = true;
             armActivityTimer();
             const statusEnum = String(resumeRes?._meta?.["cognition.ai/statusEnum"] || "").toLowerCase();
@@ -2215,6 +2241,7 @@ export class DevinCloudClient {
               // full replay and extract only the active response. Historical
               // messages are buffered so they never duplicate streamed text.
               replaying = true;
+              sawCurrentTurnBoundaryInReplay = false;
               replayMessages.clear();
               replayThoughts.clear();
               const replayRes = await resumeSession({ type: "start" });
@@ -2232,11 +2259,12 @@ export class DevinCloudClient {
               }
             }
           } catch (reconnectErr) {
-            replaying = false;
             replayMessages.clear();
             replayThoughts.clear();
-            resuming = false;
             fail(reconnectErr || disconnectError);
+          } finally {
+            replaying = false;
+            resuming = false;
           }
         })();
         return true;
@@ -2265,6 +2293,17 @@ export class DevinCloudClient {
             return;
           }
           if (kind === "user_message_chunk" || kind === "user_message") {
+            const rawUserId = update.messageId || update._meta?.["cognition.ai/eventId"] || "";
+            if (replaying) {
+              if (turnUserMessageId && rawUserId === turnUserMessageId) {
+                // Discard all earlier turns' replayed messages before our prompt.
+                replayMessages.clear();
+                replayThoughts.clear();
+                sawCurrentTurnBoundaryInReplay = true;
+              }
+              return;
+            }
+            if (rawUserId && !turnUserMessageId) turnUserMessageId = rawUserId;
             started = true;
             return;
           }

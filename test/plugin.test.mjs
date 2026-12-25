@@ -2011,8 +2011,15 @@ test("v0.8.1 (#1): mid-stream WebSocket disconnect recovers via session/resume w
   }
 });
 
-test("v0.8.2: session/new sends an absolute cwd and explicit organization metadata", async () => {
+test("v0.8.2: session/new defaults cwd to '/' (no local path leak) and honors explicit cwd + orgId metadata", async () => {
+  const prevCwd = process.env.MAGPIE_DEVIN_CLOUD_CWD;
+  delete process.env.MAGPIE_DEVIN_CLOUD_CWD;
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-acp-cwd-"));
+  const defaultClient = new DevinCloudClient({
+    token: "dummy",
+    orgId: "org-default-cwd",
+    sessionStorePath: null,
+  });
   const client = new DevinCloudClient({
     token: "dummy",
     orgId: "org-cwd",
@@ -2020,6 +2027,7 @@ test("v0.8.2: session/new sends an absolute cwd and explicit organization metada
     sessionStorePath: null,
   });
   try {
+    assert.equal(defaultClient.cwd, "/");
     const calls = [];
     client._rpc = async (method, params) => {
       calls.push({ method, params });
@@ -2032,7 +2040,10 @@ test("v0.8.2: session/new sends an absolute cwd and explicit organization metada
     assert.equal(path.isAbsolute(calls[0].params.cwd), true);
     assert.equal(calls[0].params._meta["cognition.ai/orgId"], "org-cwd");
   } finally {
+    defaultClient.close({ archive: true });
     client.close({ archive: true });
+    if (prevCwd !== undefined) process.env.MAGPIE_DEVIN_CLOUD_CWD = prevCwd;
+    fs.rmSync(cwd, { recursive: true, force: true });
   }
 });
 
@@ -2167,6 +2178,160 @@ test("v0.8.2: mid-stream resume replays a completed offline turn without duplica
     assert.deepEqual(resumeParams[1].replayFrom, { type: "start" });
     assert.equal(result.text, "Hello world, recovered from replay!");
     assert.deepEqual(emittedChunks, ["Hello ", "world, recovered from replay!"]);
+  } finally {
+    client.close();
+  }
+});
+
+test("v0.8.2: offline replay recovers brand-new text after thought-only disconnect and multi-message turns without leaking prior turns", async () => {
+  const client = new DevinCloudClient({
+    token: "dummy",
+    orgId: "org-replay-thought-multi",
+    sessionStorePath: null,
+  });
+  try {
+    const emittedText = [];
+    const emittedThought = [];
+    const resumeParams = [];
+
+    const ws1 = {
+      readyState: 1,
+      send(raw) {
+        const msg = JSON.parse(raw);
+        if (msg.method !== "session/prompt") return;
+        queueMicrotask(() => {
+          client._onMessage(ws1, {
+            data: JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }),
+          });
+          client._onMessage(ws1, {
+            data: JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "sess_replay_2",
+                update: { sessionUpdate: "user_message_chunk", messageId: "user_turn2", content: { type: "text", text: "Question 2" } },
+              },
+            }),
+          });
+          // Only thought streamed before WS died — zero text emitted yet!
+          client._onMessage(ws1, {
+            data: JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "sess_replay_2",
+                update: { sessionUpdate: "agent_thought_chunk", messageId: "th_turn2", content: { type: "text", text: "Thinking..." } },
+              },
+            }),
+          });
+          client._onClose(ws1, { code: 1011, reason: "blip" });
+        });
+      },
+      close() {},
+    };
+
+    const ws2 = {
+      readyState: 1,
+      send(raw) {
+        const msg = JSON.parse(raw);
+        if (msg.method !== "session/resume") return;
+        resumeParams.push(msg.params);
+        queueMicrotask(() => {
+          if (resumeParams.length === 1) {
+            client._onMessage(ws2, {
+              data: JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { _meta: { "cognition.ai/statusEnum": "blocked" } },
+              }),
+            });
+            return;
+          }
+          // Full replay starts with an OLD Turn 1 message that MUST be ignored!
+          client._onMessage(ws2, {
+            data: JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "sess_replay_2",
+                update: { sessionUpdate: "agent_message", messageId: "old_turn1_msg", content: [{ type: "text", text: "STALE_TURN_1_DO_NOT_EMIT" }] },
+              },
+            }),
+          });
+          // Active Turn 2 prompt boundary
+          client._onMessage(ws2, {
+            data: JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "sess_replay_2",
+                update: { sessionUpdate: "user_message_chunk", messageId: "user_turn2", content: { type: "text", text: "Question 2" } },
+              },
+            }),
+          });
+          // Completed thought + TWO new assistant messages in Turn 2
+          client._onMessage(ws2, {
+            data: JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "sess_replay_2",
+                update: { sessionUpdate: "agent_thought", messageId: "th_turn2", content: { type: "text", text: "Thinking... done." } },
+              },
+            }),
+          });
+          client._onMessage(ws2, {
+            data: JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "sess_replay_2",
+                update: { sessionUpdate: "agent_message", messageId: "msg_turn2_a", content: [{ type: "text", text: "Part A." }] },
+              },
+            }),
+          });
+          client._onMessage(ws2, {
+            data: JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "sess_replay_2",
+                update: { sessionUpdate: "agent_message", messageId: "msg_turn2_b", content: [{ type: "text", text: "Part B." }] },
+              },
+            }),
+          });
+          client._onMessage(ws2, {
+            data: JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { _meta: { "cognition.ai/statusEnum": "blocked" } },
+            }),
+          });
+        });
+      },
+      close() {},
+    };
+
+    client.ws = ws1;
+    client.initialized = true;
+    client.connect = async () => {
+      client.ws = ws2;
+      client.initialized = true;
+    };
+
+    const result = await client._promptOnSession({
+      sessionId: "sess_replay_2",
+      promptText: "Question 2",
+      onText: (d) => emittedText.push(d),
+      onThought: (d) => emittedThought.push(d),
+      timeoutMs: 5000,
+    });
+
+    assert.equal(result.thought, "Thinking... done.");
+    assert.deepEqual(emittedThought, ["Thinking...", " done."]);
+    assert.equal(result.text.includes("STALE_TURN_1"), false);
+    assert.equal(result.text, "Part A.\nPart B.");
+    assert.equal(emittedText.join(""), "Part A.\nPart B.");
   } finally {
     client.close();
   }
