@@ -1869,6 +1869,7 @@ export class DevinCloudClient {
       let promptRpcHandle = null;
       let resumeAttempts = 0;
       let resuming = false;
+      let pendingResumeError = null;
       let sawPostResumeActivity = false;
       let replaying = false;
       let replayPending = false;
@@ -2219,9 +2220,16 @@ export class DevinCloudClient {
         // already been accepted/started AND some content was already emitted
         // (pre-first-byte drops are handled cleanly by outer full-turn retry).
         const hasEmittedContent = Boolean(gotMessage || allText || allThought);
+        if (settled) {
+          return false;
+        }
+        if (resuming) {
+          // Keep the turn alive while the in-flight recovery is interrupted.
+          // The recovery coroutine will start the next bounded attempt.
+          pendingResumeError = disconnectError;
+          return true;
+        }
         if (
-          settled ||
-          resuming ||
           (nativeMcp && nativeCalls.length > 0) ||
           !hasEmittedContent ||
           resumeAttempts >= MAX_MIDSTREAM_RESUME_ATTEMPTS ||
@@ -2242,6 +2250,7 @@ export class DevinCloudClient {
         armActivityTimer();
 
         void (async () => {
+          let restarted = false;
           try {
             await this.connect();
             if (settled || signal?.aborted || this.closedByUser) return;
@@ -2290,11 +2299,19 @@ export class DevinCloudClient {
           } catch (reconnectErr) {
             replayMessages.clear();
             replayThoughts.clear();
-            fail(reconnectErr || disconnectError);
+            const interruptedByDisconnect = pendingResumeError;
+            pendingResumeError = null;
+            if (interruptedByDisconnect && resumeAttempts < MAX_MIDSTREAM_RESUME_ATTEMPTS) {
+              resuming = false;
+              onDisconnect(interruptedByDisconnect);
+              restarted = true;
+              return;
+            }
+            fail(reconnectErr || interruptedByDisconnect || disconnectError);
           } finally {
             replaying = false;
             replayPending = false;
-            resuming = false;
+            if (!restarted) resuming = false;
           }
         })();
         return true;
