@@ -1,0 +1,51 @@
+name: Release Core (semantic-release)
+
+on:
+  workflow_call:
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Checkout main with full history
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify syntax and run full unit tests before release
+        run: |
+          for file in *.mjs test/*.mjs; do
+            node --check "$file"
+          done
+          npm test
+
+      - name: Install semantic-release in isolated temp directory
+        run: |
+          mkdir -p /tmp/sr
+          npm install --no-save --prefix /tmp/sr \
+            semantic-release@24 \
+            @semantic-release/changelog@6 \
+            @semantic-release/npm@12 \
+            @semantic-release/git@10 \
+            @semantic-release/github@11
+
+      - name: Run semantic-release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NODE_PATH: /tmp/sr/node_modules
+        run: /tmp/sr/node_modules/.bin/semantic-release

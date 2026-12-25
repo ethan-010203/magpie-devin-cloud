@@ -1,0 +1,172 @@
+name: Codex PR Review & Auto-Merge
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number to review"
+        required: true
+        type: string
+      auto_merge:
+        description: "Automatically merge if all gates pass"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: pr-review-${{ github.event.workflow_run.head_sha || inputs.pr_number }}
+  cancel-in-progress: false
+
+jobs:
+  prepare-and-policy:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    outputs:
+      should_review: ${{ steps.prepare.outputs.should_review }}
+      pr_number: ${{ steps.prepare.outputs.pr_number }}
+      head_sha: ${{ steps.prepare.outputs.head_sha }}
+      policy_passed: ${{ steps.prepare.outputs.policy_passed }}
+    steps:
+      - name: Checkout trusted main branch only
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Prepare PR context and run deterministic security policy gate
+        id: prepare
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr_number || '' }}
+          EXPECTED_HEAD_SHA: ${{ github.event.workflow_run.head_sha || '' }}
+          CI_CONCLUSION: ${{ github.event.workflow_run.conclusion || 'success' }}
+          CODEX_MODEL: ${{ vars.CODEX_MODEL || 'gpt-6.2-sol' }}
+          PR_CONTEXT_DIR: .codex-pr-input
+        run: node .github/scripts/pr-review-gate.mjs prepare
+
+      - name: Upload untrusted PR context artifact for read-only Codex review
+        if: steps.prepare.outputs.should_review == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-context-${{ steps.prepare.outputs.pr_number }}-${{ steps.prepare.outputs.head_sha }}
+          path: .codex-pr-input/
+          retention-days: 1
+
+  codex-review:
+    needs: prepare-and-policy
+    if: needs.prepare-and-policy.outputs.should_review == 'true'
+    runs-on: ubuntu-latest
+    # Strict least privilege: Codex job gets READ-ONLY repo permissions and NEVER
+    # checks out untrusted PR code or executes PR scripts.
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout trusted main branch for codebase reference
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Download PR diff & metadata artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-context-${{ needs.prepare-and-policy.outputs.pr_number }}-${{ needs.prepare-and-policy.outputs.head_sha }}
+          path: .codex-pr-input
+
+      - name: Run OpenAI Codex Review (gpt-6.2-sol via codex.surf)
+        id: run_codex
+        uses: openai/codex-action@v1
+        with:
+          openai-api-key: ${{ secrets.CODEX_API_KEY }}
+          responses-api-endpoint: ${{ secrets.CODEX_RESPONSES_ENDPOINT }}
+          model: ${{ vars.CODEX_MODEL || 'gpt-6.2-sol' }}
+          permission-profile: ":read-only"
+          safety-strategy: "drop-sudo"
+          allow-users: "*"
+          allow-bots: "true"
+          prompt-file: ".github/codex/review-prompt.md"
+          output-schema-file: ".github/codex/review-schema.json"
+          output-file: "/tmp/codex-review-result.json"
+
+      - name: Upload Codex structured review artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-review-${{ needs.prepare-and-policy.outputs.pr_number }}-${{ needs.prepare-and-policy.outputs.head_sha }}
+          path: /tmp/codex-review-result.json
+          if-no-files-found: warn
+          retention-days: 1
+
+  comment-and-automerge:
+    needs: [prepare-and-policy, codex-review]
+    if: >-
+      always() &&
+      needs.prepare-and-policy.outputs.should_review == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    outputs:
+      merged: ${{ steps.finalize.outputs.merged }}
+      pr_number: ${{ steps.finalize.outputs.pr_number }}
+    steps:
+      - name: Checkout trusted main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download PR context artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-context-${{ needs.prepare-and-policy.outputs.pr_number }}-${{ needs.prepare-and-policy.outputs.head_sha }}
+          path: .codex-pr-input
+
+      - name: Download Codex review output artifact
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: codex-review-${{ needs.prepare-and-policy.outputs.pr_number }}-${{ needs.prepare-and-policy.outputs.head_sha }}
+          path: /tmp/codex-out
+
+      - name: Post inline review comments, summary report, and guarded auto-merge
+        id: finalize
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          CI_CONCLUSION: ${{ github.event.workflow_run.conclusion || 'success' }}
+          CODEX_MODEL: ${{ vars.CODEX_MODEL || 'gpt-6.2-sol' }}
+          AUTO_MERGE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.auto_merge) || 'true' }}
+          PR_CONTEXT_DIR: .codex-pr-input
+          CODEX_OUTPUT_PATH: /tmp/codex-out/codex-review-result.json
+        run: node .github/scripts/pr-review-gate.mjs finalize
+
+  auto-release:
+    needs: comment-and-automerge
+    if: needs.comment-and-automerge.outputs.merged == 'true'
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    uses: ./.github/workflows/release-core.yml

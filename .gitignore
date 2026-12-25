@@ -1,4 +1,6 @@
 node_modules/
+dist/
+.codex-pr-input/
 .DS_Store
 .env
 .env.*
