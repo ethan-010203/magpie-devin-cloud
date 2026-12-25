@@ -213,10 +213,15 @@ async function resolveTargetPr(repo, token) {
 }
 
 // Fail closed: only a completed pull_request CI run for this exact SHA counts.
+const CI_EVENTS = new Set(["pull_request", "workflow_dispatch"]);
+const CI_WAITABLE = new Set(["missing", "pending", "action_required", "unknown"]);
+
 export function evaluateCiRuns(runs, headSha) {
-  const latest = (Array.isArray(runs) ? runs : [])
-    .filter((run) => headSha && run?.head_sha === headSha && run.event === "pull_request")
-    .sort((a, b) => Number(b.id) - Number(a.id))[0];
+  const matching = (Array.isArray(runs) ? runs : [])
+    .filter((run) => headSha && run?.head_sha === headSha && CI_EVENTS.has(run.event))
+    .sort((a, b) => Number(b.id) - Number(a.id));
+  // An action_required run never executed, so it must not hide a real result.
+  const latest = matching.find((run) => run.conclusion !== "action_required") || matching[0];
   if (!latest) return "missing";
   if (latest.status !== "completed") return "pending";
   return String(latest.conclusion || "unknown");
@@ -224,13 +229,23 @@ export function evaluateCiRuns(runs, headSha) {
 
 async function fetchCiConclusion(repo, headSha, token) {
   try {
-    const query = `head_sha=${encodeURIComponent(headSha)}&event=pull_request&per_page=100`;
+    const query = `head_sha=${encodeURIComponent(headSha)}&per_page=100`;
     const data = await githubApi(`/repos/${repo}/actions/workflows/ci.yml/runs?${query}`, { token });
     return evaluateCiRuns(data?.workflow_runs, headSha);
   } catch (err) {
     console.warn("[codex-gate] CI lookup failed:", err?.message || err);
     return "unknown";
   }
+}
+
+export async function waitForCiConclusion(lookup, { timeoutMs = 0, intervalMs = 10000 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let conclusion = await lookup();
+  while (CI_WAITABLE.has(conclusion) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    conclusion = await lookup();
+  }
+  return conclusion;
 }
 
 export function evaluateMergeSnapshot({ meta, pr, files, diff }) {
@@ -413,7 +428,9 @@ async function runFinalize() {
     });
   }
 
-  const ciConclusion = await fetchCiConclusion(repo, headSha, token);
+  const ciConclusion = await waitForCiConclusion(() => fetchCiConclusion(repo, headSha, token), {
+    timeoutMs: (Number(process.env.CI_WAIT_SECONDS) || 0) * 1000,
+  });
   const policy = await loadMergePolicy(repo, meta, token);
   const mergeDecision = decideAutoMerge({
     ciPassed: ciConclusion === "success",
