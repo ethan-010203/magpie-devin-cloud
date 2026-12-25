@@ -1,3 +1,10 @@
+## [0.8.11](https://github.com/ethan-010203/magpie-devin-cloud/compare/v0.8.10...v0.8.11) (2026-12-25)
+
+
+### Bug Fixes
+
+* 修复会话锁死、会话泄漏与工具参数丢失 ([e0dca73](https://github.com/ethan-010203/magpie-devin-cloud/commit/e0dca7376129b744583e1abcb9f175b2dafb2f7a)), closes [#42](https://github.com/ethan-010203/magpie-devin-cloud/issues/42)
+
 ## [0.8.10](https://github.com/ethan-010203/magpie-devin-cloud/compare/v0.8.9...v0.8.10) (2026-12-25)
 
 
