@@ -55,7 +55,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ inputs.pr_number || '' }}
           EXPECTED_HEAD_SHA: ${{ github.event.workflow_run.head_sha || '' }}
-          CODEX_MODEL: ${{ vars.CODEX_MODEL || 'gpt-6.2-sol' }}
+          CODEX_MODEL: ${{ vars.CODEX_MODEL || 'gpt-6.3-astra' }}
           PR_CONTEXT_DIR: codex-pr-input
         run: node .github/scripts/pr-review-gate.mjs prepare
 
@@ -88,13 +88,14 @@ jobs:
           name: pr-context-${{ needs.prepare-and-policy.outputs.pr_number }}-${{ needs.prepare-and-policy.outputs.head_sha }}
           path: codex-pr-input
 
-      - name: Run OpenAI Codex Review (gpt-6.2-sol via codex.surf)
+      - name: Run OpenAI Codex Review (gpt-6.3-astra via codex.surf)
         id: run_codex
         uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11 # v1.16
         with:
           openai-api-key: ${{ secrets.CODEX_API_KEY }}
           responses-api-endpoint: ${{ secrets.CODEX_RESPONSES_ENDPOINT }}
-          model: ${{ vars.CODEX_MODEL || 'gpt-6.2-sol' }}
+          model: ${{ vars.CODEX_MODEL || 'gpt-6.3-astra' }}
+          effort: "high"
           permission-profile: ":read-only"
           safety-strategy: "drop-sudo"
           allow-users: "*"
@@ -156,7 +157,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          CODEX_MODEL: ${{ vars.CODEX_MODEL || 'gpt-6.2-sol' }}
+          CODEX_MODEL: ${{ vars.CODEX_MODEL || 'gpt-6.3-astra' }}
           AUTO_MERGE: ${{ vars.AUTO_MERGE_ENABLED == 'true' && (github.event_name != 'workflow_dispatch' || inputs.auto_merge) }}
           PR_CONTEXT_DIR: codex-pr-input
           CODEX_OUTPUT_PATH: /tmp/codex-out/codex-review-result.json

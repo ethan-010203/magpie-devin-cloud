@@ -3,6 +3,8 @@
 // fetched from the GitHub API — never executes untrusted PR code.
 
 const PROTECTED_PATH_PATTERNS = [
+  { re: /^package\.json$/, reason: "modifies the package manifest (install scripts, dependencies, published files)" },
+  { re: /^(\.npmrc|npm-shrinkwrap\.json|binding\.gyp)$/, reason: "changes what npm installs or runs" },
   { re: /^\.github\//, reason: "modifies GitHub Actions workflows, Codex prompts, or repo templates" },
   { re: /^\.releaserc/, reason: "modifies automated release configuration" },
   { re: /^devin-oauth\.mjs$/, reason: "modifies OAuth/credential authentication flow (requires human review)" },
@@ -65,6 +67,7 @@ export function parseUnifiedDiff(diffText = "") {
   const lines = String(diffText || "").split(/\r?\n/);
   let current = null;
   let rightLine = 0;
+  let inHunk = false;
 
   for (const line of lines) {
     const header = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
@@ -72,17 +75,20 @@ export function parseUnifiedDiff(diffText = "") {
       current = { oldPath: header[1], path: header[2], added: [], removed: [], rightLines: new Set() };
       sections.push(current);
       rightLine = 0;
+      inHunk = false;
       continue;
     }
     if (!current) continue;
-    if (line.startsWith("+++ b/")) {
+    // Inside a hunk, "+++ b/x" is an added line, not a file header.
+    if (!inHunk && line.startsWith("+++ b/")) {
       current.path = line.slice(6);
       continue;
     }
-    if (line.startsWith("+++ ") || line.startsWith("--- ")) continue;
+    if (!inHunk && (line.startsWith("+++ ") || line.startsWith("--- "))) continue;
     const hunk = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
     if (hunk) {
       rightLine = Number(hunk[1]);
+      inHunk = true;
       continue;
     }
     if (line.startsWith("+")) {
@@ -152,9 +158,11 @@ export function evaluatePrPolicy({ pr = {}, files = [], diff = "" } = {}) {
   for (const file of fileList) {
     const filename = String(file?.filename || "");
     if (!filename) continue;
-    for (const rule of PROTECTED_PATH_PATTERNS) {
-      if (rule.re.test(filename)) {
-        violations.push(`Protected path "${filename}": ${rule.reason}.`);
+    for (const name of [filename, String(file.previous_filename || "")]) {
+      for (const rule of PROTECTED_PATH_PATTERNS) {
+        if (rule.re.test(name)) {
+          violations.push(`Protected path "${name}": ${rule.reason}.`);
+        }
       }
     }
     if (file.status !== "removed" && (file.changes || 0) > 0 && typeof file.patch !== "string") {
@@ -163,6 +171,10 @@ export function evaluatePrPolicy({ pr = {}, files = [], diff = "" } = {}) {
   }
 
   const sections = parseUnifiedDiff(diff);
+  const headerCount = String(diff || "").split(/\r?\n/).filter((line) => line.startsWith("diff --git ")).length;
+  if (headerCount !== sections.length) {
+    violations.push("PR contains file names the policy gate cannot parse.");
+  }
   let addedTests = 0;
   let removedTests = 0;
 
@@ -210,7 +222,7 @@ export function evaluatePrPolicy({ pr = {}, files = [], diff = "" } = {}) {
             violations.push(`Non-allowlisted external host "${host}" added in "${file}".`);
           }
         }
-        if (trimmed.startsWith("//") || trimmed.startsWith("*")) continue;
+        if (trimmed.startsWith("//") || (trimmed.startsWith("*") && !trimmed.includes("*/"))) continue;
         for (const pat of DANGEROUS_RUNTIME_PATTERNS) {
           if (pat.skipIf && pat.skipIf.test(line)) continue;
           if (pat.re.test(line)) {
