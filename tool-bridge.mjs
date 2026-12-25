@@ -959,7 +959,16 @@ function truncateProse(text, maxChars) {
   return slice.trimEnd() + "…";
 }
 
-function compactSchema(node, maxDescChars = 0) {
+// Keys of these objects are caller-defined names, not JSON Schema keywords.
+const SCHEMA_NAME_MAPS = new Set([
+  "properties",
+  "patternProperties",
+  "$defs",
+  "definitions",
+  "dependentSchemas",
+]);
+
+function compactSchema(node, maxDescChars = 0, isNameMap = false) {
   if (Array.isArray(node)) return node.map((item) => compactSchema(item, maxDescChars));
   if (!node || typeof node !== "object") return node;
   const out = {};
@@ -967,6 +976,10 @@ function compactSchema(node, maxDescChars = 0) {
   // keys) vs JS insertion order never causes false-positive tool diffs!
   for (const k of Object.keys(node).sort()) {
     const v = node[k];
+    if (isNameMap) {
+      if (v !== undefined) out[k] = compactSchema(v, maxDescChars);
+      continue;
+    }
     if (
       k === "$schema" ||
       k === "$id" ||
@@ -983,7 +996,7 @@ function compactSchema(node, maxDescChars = 0) {
       if (cleaned) out[k] = cleaned;
       continue;
     }
-    if (v !== undefined) out[k] = compactSchema(v, maxDescChars);
+    if (v !== undefined) out[k] = compactSchema(v, maxDescChars, SCHEMA_NAME_MAPS.has(k));
   }
   return out;
 }

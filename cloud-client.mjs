@@ -65,6 +65,7 @@ const SLEEP_SETTLE_GUARD_MS = 9_000;
 const MAX_RECYCLED_SLOT_AGE_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_PROTOCOL_REFRESH_TURNS = 20;
 const DEFAULT_MAX_SLOT_TURNS = 100;
+const CANCEL_SETTLE_TIMEOUT_MS = 5_000;
 
 // Fallback model catalog with accurate context/output windows and provider info.
 // Live `session/new` configOptions dynamically enrich and extend this list.
@@ -615,6 +616,7 @@ export class DevinCloudClient {
     this._creatingSessions = new Map();
     this._staleSessionIdsToArchive = [];
     this._pendingArchiveRetries = new Map();
+    this._cancelSettles = new Map();
     this.nativeSessionTools = new Map();
     this.nativeCalls = new Map();
     this.closedByUser = false;
@@ -778,7 +780,7 @@ export class DevinCloudClient {
   }
 
   _savePersistedSessions() {
-    if (!this.sessionStorePath) return;
+    if (!this.sessionStorePath || this._storeSealed) return;
     const records = [];
     for (const [poolKey, entry] of this.sessions.entries()) {
       if (!entry?.sessionId) continue;
@@ -1066,6 +1068,8 @@ export class DevinCloudClient {
         // ignore best-effort archive on close
       }
     }
+    // Requests that unwind after this point must not overwrite the saved pool.
+    this._storeSealed = true;
     for (const entry of this.sessions.values()) {
       entry.busy = false;
       this._notifySessionIdle(entry);
@@ -1083,6 +1087,7 @@ export class DevinCloudClient {
   }
 
   async connect() {
+    if (this.closedByUser) throw transportError("Devin Cloud client was closed");
     // If the server asked to close/handover and nothing is in flight, reconnect cleanly.
     if (this._closingRequested && this.turns.size === 0 && isOpen(this.ws)) {
       this._closingRequested = false;
@@ -1119,11 +1124,11 @@ export class DevinCloudClient {
           this._closingRequested = false;
           const detectedMode = selectNativeMcpMode(this.nativeMcpCapabilities);
           this.logger.info?.(
-            isSupportedNativeMcpMode(detectedMode)
+            this.nativeMcpSupported()
               ? `[magpie-devin-cloud] Devin MCP transport: ${detectedMode} (native MCP enabled)`
               : detectedMode === "none"
                 ? "[magpie-devin-cloud] Devin MCP transport: none (using compatibility tool bridge)"
-                : `[magpie-devin-cloud] Devin MCP transport: ${detectedMode} (unsupported by client; using compatibility tool bridge)`,
+                : `[magpie-devin-cloud] Devin MCP transport: ${detectedMode} (unsupported or not enabled; using compatibility tool bridge)`,
           );
           this.initialized = true;
           // Re-register local native MCP tools for any pooled sessions after reconnect.
@@ -1148,6 +1153,7 @@ export class DevinCloudClient {
             `[magpie-devin-cloud] WebSocket connect attempt ${attempt + 1} failed, retrying in ${delay} ms`,
           );
           await new Promise((resolve) => setTimeout(resolve, delay));
+          if (this.closedByUser) throw transportError("Devin Cloud client was closed");
         }
       }
       throw lastError || transportError("Devin Cloud connection failed");
@@ -1162,7 +1168,11 @@ export class DevinCloudClient {
   }
 
   nativeMcpSupported() {
-    return isSupportedNativeMcpMode(this.nativeMcpMode());
+    // Opt-in: sequential native tool calls within one turn are not supported yet.
+    return (
+      process.env.MAGPIE_DEVIN_CLOUD_NATIVE_MCP === "1" &&
+      isSupportedNativeMcpMode(this.nativeMcpMode())
+    );
   }
 
   async _openSocket() {
@@ -1170,7 +1180,6 @@ export class DevinCloudClient {
       throw new Error("This runtime has no global WebSocket");
     }
     this.initialized = false;
-    this.closedByUser = false;
     this._stopWsPing();
     if (this.ws) {
       try {
@@ -1482,7 +1491,45 @@ export class DevinCloudClient {
   }
 
   cancelSession(sessionId) {
-    return this._rpc("session/cancel", { sessionId }, 5000).catch(() => undefined);
+    const sid = String(sessionId || "");
+    if (!sid) return Promise.resolve(undefined);
+    const pending = this._rpc("session/cancel", { sessionId: sid }, 5000).catch(() => undefined);
+    this._cancelSettles.set(sid, pending);
+    void pending.finally(() => {
+      if (this._cancelSettles.get(sid) === pending) this._cancelSettles.delete(sid);
+    });
+    return pending;
+  }
+
+  async _waitForCancelSettle(sessionId, signal, timeoutMs = CANCEL_SETTLE_TIMEOUT_MS) {
+    const pending = this._cancelSettles.get(String(sessionId || ""));
+    if (!pending) return;
+    let timer = null;
+    let onAbort = null;
+    try {
+      await Promise.race([
+        pending,
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+        }),
+        ...(signal
+          ? [
+              new Promise((_, reject) => {
+                onAbort = () => {
+                  const error = new Error("Devin Cloud request aborted while waiting for cancellation");
+                  error._aborted = true;
+                  reject(error);
+                };
+                if (signal.aborted) onAbort();
+                else signal.addEventListener("abort", onAbort, { once: true });
+              }),
+            ]
+          : []),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+    }
   }
 
   sleepSession(sessionId) {
@@ -1877,6 +1924,8 @@ export class DevinCloudClient {
       continuationResolve = resolve;
       continuationReject = reject;
     });
+    // The caller may not be awaiting this yet when the socket drops.
+    continuation.catch(() => undefined);
 
     const initial = new Promise((resolve, reject) => {
       let settled = false;
@@ -1980,6 +2029,7 @@ export class DevinCloudClient {
         settled = true;
         cleanup();
         const err = error instanceof Error ? error : new Error(String(error));
+        if (turnMessageIds.size > 0) err._messageIds = [...turnMessageIds];
         if (!err.httpStatus) err.httpStatus = classifyErrorStatus(err);
         if (initialResolved) continuationReject(err);
         else {
@@ -2243,7 +2293,13 @@ export class DevinCloudClient {
 
       const onAbort = () => {
         void this.cancelSession(sessionId).catch(() => undefined);
-        fail(new Error("Devin Cloud request aborted"));
+        const err = new Error("Devin Cloud request aborted");
+        err._aborted = true;
+        // A missing socket is tolerated here because the caller may be using
+        // a transport adapter that does not expose readyState. A known closed
+        // socket must still follow the normal orphan-session cleanup path.
+        if (this.ws && !isOpen(this.ws)) err._transport = true;
+        fail(err);
       };
 
       if (signal) {
@@ -2787,7 +2843,7 @@ export class DevinCloudClient {
       let tracedToolDiff = null;
       const tQueue = Date.now();
 
-      if (allowReuse && reuseSessions) {
+      if (reuseSessions) {
         // Keep the check-then-lock critical section synchronous (zero awaits
         // when unlocked) so concurrent first-turn requests cannot both miss
         // `_creatingSessions` and race into duplicate `createSession()` calls.
@@ -2801,7 +2857,13 @@ export class DevinCloudClient {
             await this._waitForSessionIdle(busyEntry, signal, timeoutMs);
           }
         }
-        const existing = this.sessions.get(poolKey);
+        if (!allowReuse && this.sessions.has(poolKey)) {
+          // Another request took this key while this one was failing. Retire its
+          // idle session, or stay out of the pool if it cannot be retired.
+          this._evictSession(poolKey, archive);
+          ephemeral = this.sessions.has(poolKey);
+        }
+        const existing = allowReuse ? this.sessions.get(poolKey) : null;
         if (trace) trace.layer3_acp.timingsMs.queueWaitMs = Date.now() - tQueue;
         if (existing) {
           if (existing && nativeMcp && existing.nativeTurn) {
@@ -3088,9 +3150,19 @@ export class DevinCloudClient {
         entry.nativeTools = canonical.tools;
         this.nativeSessionTools.set(entry.sessionId, canonical.tools);
       }
-      if (reusedSession && entry.slept) {
-        wokeFromSleep = true;
-        await this._waitIfSuspending(entry, signal);
+      try {
+        if (reusedSession && entry.slept) {
+          wokeFromSleep = true;
+          await this._waitIfSuspending(entry, signal);
+        }
+        if (reusedSession && !resumeNative) {
+          await this._waitForCancelSettle(entry.sessionId, signal);
+        }
+      } catch (error) {
+        // Nothing was sent yet, so the session stays pooled for the next request.
+        entry.busy = false;
+        this._notifySessionIdle(entry);
+        throw error;
       }
       let emittedAnything = false;
       let emittedTextOrTool = false;
@@ -3368,11 +3440,31 @@ export class DevinCloudClient {
       } catch (error) {
         entry.busy = false;
         this._notifySessionIdle(entry);
-        if (!ephemeral && this.sessions.get(poolKey) === entry) {
-          this.sessions.delete(poolKey);
+        const preserveAbortedReuse =
+          Boolean(error?._aborted) &&
+          Boolean(signal?.aborted) &&
+          reusedSession &&
+          !ephemeral &&
+          !resumeNative &&
+          !entry.isPlainWorker &&
+          Boolean(entry.lastAssistant) &&
+          !error?._transport &&
+          !isTransientSocketError(error);
+        if (preserveAbortedReuse) {
+          if (error?._messageIds) {
+            for (const id of error._messageIds) entry.seenMessageIds.add(String(id));
+          }
+          entry.slept = false;
+          entry.sleepingAt = 0;
+          entry.lastUsedAt = Date.now();
           this._savePersistedSessions();
+        } else {
+          if (!ephemeral && this.sessions.get(poolKey) === entry) {
+            this.sessions.delete(poolKey);
+            this._savePersistedSessions();
+          }
+          this._archiveOrQueueSession(entry.sessionId, archive);
         }
-        this._archiveOrQueueSession(entry.sessionId, archive);
         error._emittedAnything = emittedAnything;
         error._wasReused = reusedSession || recycledSlot;
         throw error;
@@ -3390,6 +3482,7 @@ export class DevinCloudClient {
       const canRetry =
         !error?._emittedAnything &&
         !signal?.aborted &&
+        !this.closedByUser &&
         (hitConcurrencyCap || error?._wasReused || isTransientSocketError(error) || isMessageTooLongError(error));
       if (canRetry) {
         if (trace) trace.layer3_acp.retriedAfterError = String(error?.message || error);
