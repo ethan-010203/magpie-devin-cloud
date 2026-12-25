@@ -581,6 +581,19 @@ function rpcError(method, error) {
   return err;
 }
 
+function isPermanentArchiveError(error) {
+  if (!error) return false;
+  const code = Number(error.code);
+  const status = Number(error.httpStatus);
+  const msg = String(error.message || "");
+  return (
+    code === -32002 ||
+    status === 403 ||
+    status === 404 ||
+    /\b(access denied|forbidden|not found|does not exist)\b/i.test(msg)
+  );
+}
+
 function isOpen(ws) {
   return Boolean(ws && ws.readyState === 1);
 }
@@ -854,6 +867,11 @@ export class DevinCloudClient {
       return;
     }
     void this.archiveSession(sid).catch((error) => {
+      if (isPermanentArchiveError(error)) {
+        this.ownedSessionIds.delete(sid);
+        this._pendingArchiveRetries.delete(sid);
+        return;
+      }
       this.logger.warn?.(
         `[magpie-devin-cloud] archiveSession(${sid}) failed, queued for retry on reconnect: ${error?.message || error}`,
       );
@@ -867,34 +885,74 @@ export class DevinCloudClient {
     const ids = [...new Set(this._staleSessionIdsToArchive)];
     this._staleSessionIdsToArchive = [];
     // Sleep each orphaned/stale session first to release concurrent VM slots,
-    // then bulk-archive them cleanly. Failed batches re-queue up to 3 attempts.
+    // then bulk-archive them cleanly. Failed batches re-queue up to 3 attempts,
+    // while permanently inaccessible/deleted IDs (-32002 / 403 / 404) are
+    // isolated and dropped so one dead ID never poisons valid siblings or loops
+    // forever across restarts.
     for (const id of ids) {
       await this.sleepSession(id).catch(() => undefined);
     }
+    const requeueTransient = (id) => {
+      const attempts = (this._pendingArchiveRetries.get(id) || 0) + 1;
+      if (attempts < 3) {
+        this._pendingArchiveRetries.set(id, attempts);
+        if (!this._staleSessionIdsToArchive.includes(id)) {
+          this._staleSessionIdsToArchive.push(id);
+        }
+      } else {
+        this._pendingArchiveRetries.delete(id);
+      }
+    };
+    const markArchivedOrDropped = (id) => {
+      this.ownedSessionIds.delete(id);
+      this._pendingArchiveRetries.delete(id);
+    };
     try {
       await this._rpc(
         "_cognition.ai/sessions/bulkArchive",
         { session_ids: ids, archive: true },
         10000,
       );
-      for (const id of ids) {
-        this.ownedSessionIds.delete(id);
-        this._pendingArchiveRetries.delete(id);
-      }
+      for (const id of ids) markArchivedOrDropped(id);
     } catch (error) {
-      this.logger.warn?.(
-        `[magpie-devin-cloud] stale session bulkArchive failed (${ids.length} session(s)): ${error?.message || error}`,
-      );
-      for (const id of ids) {
-        const attempts = (this._pendingArchiveRetries.get(id) || 0) + 1;
-        if (attempts < 3) {
-          this._pendingArchiveRetries.set(id, attempts);
-          if (!this._staleSessionIdsToArchive.includes(id)) {
-            this._staleSessionIdsToArchive.push(id);
-          }
+      if (isPermanentArchiveError(error)) {
+        if (ids.length === 1) {
+          markArchivedOrDropped(ids[0]);
         } else {
-          this._pendingArchiveRetries.delete(id);
+          let transientFailed = 0;
+          for (const id of ids) {
+            if (this.closedByUser || !isOpen(this.ws)) {
+              requeueTransient(id);
+              transientFailed += 1;
+              continue;
+            }
+            try {
+              await this._rpc(
+                "_cognition.ai/sessions/bulkArchive",
+                { session_ids: [id], archive: true },
+                10000,
+              );
+              markArchivedOrDropped(id);
+            } catch (singleErr) {
+              if (isPermanentArchiveError(singleErr)) {
+                markArchivedOrDropped(id);
+              } else {
+                requeueTransient(id);
+                transientFailed += 1;
+              }
+            }
+          }
+          if (transientFailed > 0) {
+            this.logger.warn?.(
+              `[magpie-devin-cloud] stale session fallback archive had ${transientFailed} transient failure(s)`,
+            );
+          }
         }
+      } else {
+        this.logger.warn?.(
+          `[magpie-devin-cloud] stale session bulkArchive failed (${ids.length} session(s)): ${error?.message || error}`,
+        );
+        for (const id of ids) requeueTransient(id);
       }
     }
     this._savePersistedSessions();

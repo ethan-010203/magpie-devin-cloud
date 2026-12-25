@@ -3198,3 +3198,77 @@ test("a socket drop after a native tool call causes no unhandled rejection", asy
   await assert.rejects(continuation, /WebSocket closed/);
   client.close();
 });
+
+test("stale bulkArchive isolates and drops permanent -32002 Access denied IDs while archiving valid siblings", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-devin-archive-"));
+  const storePath = path.join(tmpDir, "sessions.json");
+  const client = new DevinCloudClient({ token: "dummy", orgId: "org-archive", sessionStorePath: storePath });
+  client.ws = { readyState: 1, close() {} };
+  client.initialized = true;
+  client.ownedSessionIds.add("sess_dead");
+  client.ownedSessionIds.add("sess_valid");
+  client.ownedSessionIds.add("sess_transient");
+  client._staleSessionIdsToArchive = ["sess_dead", "sess_valid", "sess_transient"];
+
+  const archived = [];
+  client.sleepSession = async () => ({});
+  client._rpc = async (method, params) => {
+    if (method !== "_cognition.ai/sessions/bulkArchive") return {};
+    const ids = params.session_ids || [];
+    if (ids.includes("sess_dead")) {
+      const err = new Error("Devin Cloud _cognition.ai/sessions/bulkArchive: Access denied");
+      err.code = -32002;
+      throw err;
+    }
+    if (ids.includes("sess_transient")) {
+      const err = new Error("Devin Cloud _cognition.ai/sessions/bulkArchive: temporary 503");
+      err.httpStatus = 503;
+      throw err;
+    }
+    archived.push(...ids);
+    return {};
+  };
+
+  try {
+    await client._flushStalePersistedSessions();
+    assert.deepEqual(archived, ["sess_valid"]);
+    assert.equal(client.ownedSessionIds.has("sess_dead"), false);
+    assert.equal(client.ownedSessionIds.has("sess_valid"), false);
+    // Transient failure stays queued for retry; dead and valid IDs are cleared from disk!
+    assert.deepEqual(client._staleSessionIdsToArchive, ["sess_transient"]);
+    const saved = JSON.parse(fs.readFileSync(storePath, "utf8"));
+    assert.deepEqual(saved.pendingArchiveIds, ["sess_transient"]);
+  } finally {
+    client.close({ archive: false });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("_archiveOrQueueSession drops permanent Access denied errors without re-queuing and keeps transient errors", async () => {
+  const client = new DevinCloudClient({ token: "dummy", orgId: "org-archive-single", sessionStorePath: null });
+  client.ws = { readyState: 1, close() {} };
+  client.initialized = true;
+  client.ownedSessionIds.add("sess_perm");
+  client.ownedSessionIds.add("sess_temp");
+
+  client.archiveSession = async (sid) => {
+    if (sid === "sess_perm") {
+      const err = new Error("Devin Cloud _cognition.ai/sessions/bulkArchive: Access denied");
+      err.code = -32002;
+      throw err;
+    }
+    const err = new Error("temporary network timeout");
+    err.httpStatus = 504;
+    throw err;
+  };
+
+  try {
+    client._archiveOrQueueSession("sess_perm", true);
+    client._archiveOrQueueSession("sess_temp", true);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(client.ownedSessionIds.has("sess_perm"), false);
+    assert.deepEqual(client._staleSessionIdsToArchive, ["sess_temp"]);
+  } finally {
+    client.close({ archive: false });
+  }
+});

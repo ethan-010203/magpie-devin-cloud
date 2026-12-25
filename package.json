@@ -38,6 +38,12 @@
     "node": ">=22"
   },
   "magpie": {
+    "name": "Devin Cloud",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSJiZyIgeDE9IjAiIHkxPSIwIiB4Mj0iMSIgeTI9IjEiPjxzdG9wIG9mZnNldD0iMCIgc3RvcC1jb2xvcj0iIzBmMTcyYSIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzFlMjkzYiIvPjwvbGluZWFyR3JhZGllbnQ+PGxpbmVhckdyYWRpZW50IGlkPSJjIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+PHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjMzhiZGY4Ii8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjMzRkMzk5Ii8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9InVybCgjYmcpIi8+PHBhdGggZD0iTTIxIDQ0aDIzYTkgOSAwIDAgMCAxLjQtMTcuOUExMyAxMyAwIDAgMCAyMC42IDI0IDguNSA4LjUgMCAwIDAgMjEgNDRaIiBmaWxsPSJ1cmwoI2MpIi8+PHBhdGggZD0iTTM0IDI1bC03IDEwaDVsLTIgOCA4LTExaC01bDEtN1oiIGZpbGw9IiMwZjE3MmEiLz48L3N2Zz4=",
+    "summary": {
+      "en": "Use Devin Cloud models (including linked ChatGPT plan models like Claude Opus 5.6 Fast & GPT-6.3 Astra) in Magpie via ACP WebSocket with browser OAuth, session reuse, abort keepalive, and zero-truncation chunking.",
+      "zh": "通过 ACP WebSocket 把 Devin Cloud 模型（支持已绑定 ChatGPT 套餐额度的 Claude Opus 5.6 Fast、GPT-6.3 Astra 等）接入 Magpie，支持浏览器 OAuth 登录、同会话复用、中断保活与大上下文零截断分片。"
+    },
     "options": {}
   }
 }
