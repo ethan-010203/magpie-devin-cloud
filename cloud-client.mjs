@@ -1863,6 +1863,7 @@ export class DevinCloudClient {
       let resuming = false;
       let sawPostResumeActivity = false;
       let replaying = false;
+      let replayPending = false;
       let turnUserMessageId = "";
       let sawCurrentTurnBoundaryInReplay = false;
       const MAX_MIDSTREAM_RESUME_ATTEMPTS = 2;
@@ -1995,6 +1996,9 @@ export class DevinCloudClient {
       const flushReplay = () => {
         let matched = false;
         let sawActiveTurn = sawCurrentTurnBoundaryInReplay;
+        // When our prompt ID is known but missing from the replay, only message
+        // IDs can identify this turn: an older answer may share the same prefix.
+        const requireIdMatch = Boolean(turnUserMessageId) && !sawCurrentTurnBoundaryInReplay;
 
         // Process replayed thoughts first so a turn that disconnected after
         // emitting thoughts (before any visible text) establishes the active
@@ -2004,10 +2008,10 @@ export class DevinCloudClient {
           if (!piece) continue;
           const state = thoughts.get(thoughtId);
           let delta = "";
-          if (state?.emitted && piece.startsWith(state.emitted)) {
+          if (state?.emitted && piece.startsWith(state.emitted) && (replay.rawId || !requireIdMatch)) {
             delta = piece.slice(state.emitted.length);
             sawActiveTurn = true;
-          } else if (!state?.emitted && allThought && piece.startsWith(allThought)) {
+          } else if (!requireIdMatch && !state?.emitted && allThought && piece.startsWith(allThought)) {
             delta = piece.slice(allThought.length);
             sawActiveTurn = true;
           } else if (sawActiveTurn && !state?.emitted) {
@@ -2033,10 +2037,10 @@ export class DevinCloudClient {
           if (!piece) continue;
           const state = messages.get(messageId);
           let delta = "";
-          if (state?.emitted && piece.startsWith(state.emitted)) {
+          if (state?.emitted && piece.startsWith(state.emitted) && (replay.rawId || !requireIdMatch)) {
             delta = piece.slice(state.emitted.length);
             sawActiveTurn = true;
-          } else if (!state?.emitted && allText && piece.startsWith(allText)) {
+          } else if (!requireIdMatch && !state?.emitted && allText && piece.startsWith(allText)) {
             delta = piece.slice(allText.length);
             sawActiveTurn = true;
           } else if (sawActiveTurn && !state?.emitted) {
@@ -2245,6 +2249,7 @@ export class DevinCloudClient {
               // full replay and extract only the active response. Historical
               // messages are buffered so they never duplicate streamed text.
               replaying = true;
+              replayPending = true;
               sawCurrentTurnBoundaryInReplay = false;
               replayMessages.clear();
               replayThoughts.clear();
@@ -2268,6 +2273,7 @@ export class DevinCloudClient {
             fail(reconnectErr || disconnectError);
           } finally {
             replaying = false;
+            replayPending = false;
             resuming = false;
           }
         })();
@@ -2334,7 +2340,9 @@ export class DevinCloudClient {
               // During mid-stream `session/resume`, Devin emits an initial
               // `state_update: idle` (without stopReason) when a turn finished
               // offline — do not falsely treat that as a complete response.
-              if (resumeAttempts > 0 && !sawPostResumeActivity && !update.stopReason) {
+              // Until the replay matches this turn, even a stopReason must not
+              // complete it: the text streamed so far may be truncated.
+              if (resumeAttempts > 0 && !sawPostResumeActivity && (replayPending || !update.stopReason)) {
                 return;
               }
               if ((gotMessage || allText || allThought) && (resumeAttempts === 0 || sawPostResumeActivity || Boolean(update.stopReason))) {
@@ -2404,6 +2412,8 @@ export class DevinCloudClient {
       promptRpcHandle = handle;
       handle.promise
         .then((result) => {
+          // Save the ID even if the socket dropped right after this response.
+          if (result?.messageId) turnUserMessageId = String(result.messageId);
           if (promptRpcHandle !== handle) return;
           promptRpcHandle = null;
           promptAccepted = true;

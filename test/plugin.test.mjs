@@ -2224,6 +2224,109 @@ test("v0.8.2: mid-stream resume replays a completed offline turn without duplica
   }
 });
 
+async function promptThroughReplay(replayUpdates) {
+  const sessionId = "sess_replay_boundary";
+  const client = new DevinCloudClient({ token: "dummy", orgId: "org-test", sessionStorePath: null });
+  const emitted = [];
+  let resumeCount = 0;
+  const deliver = (ws, message) => client._onMessage(ws, { data: JSON.stringify({ jsonrpc: "2.0", ...message }) });
+  const update = (ws, value) => deliver(ws, { method: "session/update", params: { sessionId, update: value } });
+
+  const ws1 = {
+    readyState: 1,
+    send(raw) {
+      const msg = JSON.parse(raw);
+      if (msg.method !== "session/prompt") return;
+      queueMicrotask(() => {
+        deliver(ws1, { id: msg.id, result: { messageId: "user_current" } });
+        update(ws1, { sessionUpdate: "state_update", state: "running" });
+        update(ws1, { sessionUpdate: "agent_message_chunk", messageId: "msg_current", content: { type: "text", text: "Hello " } });
+        client._onClose(ws1, { code: 1011, reason: "blip" });
+      });
+    },
+    close() {},
+  };
+  const ws2 = {
+    readyState: 1,
+    send(raw) {
+      const msg = JSON.parse(raw);
+      if (msg.method !== "session/resume") return;
+      resumeCount += 1;
+      const isReplay = resumeCount > 1;
+      queueMicrotask(() => {
+        if (isReplay) {
+          for (const value of replayUpdates) update(ws2, value);
+          update(ws2, { sessionUpdate: "replay_complete" });
+          update(ws2, { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" });
+        }
+        deliver(ws2, { id: msg.id, result: { _meta: { "cognition.ai/statusEnum": "idle" } } });
+      });
+    },
+    close() {},
+  };
+  client.ws = ws1;
+  client.initialized = true;
+  client.connect = async () => {
+    client.ws = ws2;
+    client.initialized = true;
+  };
+  try {
+    const result = await client._promptOnSession({
+      sessionId,
+      promptText: "Current question",
+      onText: (delta) => emitted.push(delta),
+      timeoutMs: 5000,
+    });
+    return { text: result.text, emitted: emitted.join("") };
+  } catch (error) {
+    return { error, emitted: emitted.join("") };
+  } finally {
+    client.close();
+  }
+}
+
+const replayedUser = (messageId) => ({
+  sessionUpdate: "user_message",
+  messageId,
+  content: [{ type: "text", text: "Question" }],
+});
+const replayedAnswer = (messageId, text) => ({
+  sessionUpdate: "agent_message",
+  messageId,
+  content: [{ type: "text", text }],
+});
+
+test("replay uses the prompt messageId to skip an older answer with the same prefix", async () => {
+  const result = await promptThroughReplay([
+    replayedUser("user_old"),
+    replayedAnswer("msg_old", "Hello from the old turn"),
+    replayedUser("user_current"),
+    replayedAnswer("msg_current", "Hello world"),
+  ]);
+  assert.equal(result.error, undefined);
+  assert.equal(result.text, "Hello world");
+  assert.equal(result.emitted, "Hello world");
+});
+
+test("replay without user messages only accepts answers matched by message ID", async () => {
+  const result = await promptThroughReplay([
+    replayedAnswer("msg_old", "Hello from the old turn"),
+    replayedAnswer("msg_current", "Hello world"),
+  ]);
+  assert.equal(result.error, undefined);
+  assert.equal(result.text, "Hello world");
+  assert.equal(result.emitted, "Hello world");
+});
+
+test("replay without the current turn fails instead of returning old or truncated text", async () => {
+  const result = await promptThroughReplay([
+    replayedUser("user_old"),
+    replayedAnswer("msg_old", "Hello from the old turn"),
+  ]);
+  assert.ok(result.error instanceof Error);
+  assert.equal(result.emitted, "Hello ");
+});
+
 test("v0.8.2: offline replay recovers brand-new text after thought-only disconnect and multi-message turns without leaking prior turns", async () => {
   const client = new DevinCloudClient({
     token: "dummy",
