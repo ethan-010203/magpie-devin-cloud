@@ -6,7 +6,6 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
-  # Started by issue-triage-autofix.yml: pull_request runs for bot PRs wait for approval.
   workflow_dispatch:
 
 permissions:
