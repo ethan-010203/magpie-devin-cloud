@@ -1631,6 +1631,7 @@ export class DevinCloudClient {
     if (canKeep) {
       const slot = {
         sessionId: entry.sessionId,
+        cwd: resolveSessionCwd(entry.cwd || this.cwd),
         modelValue: entry.modelValue || "",
         slotTurns: Number(entry.slotTurns) || 0,
         slept: Boolean(entry.slept),
@@ -1685,6 +1686,7 @@ export class DevinCloudClient {
         this.sessions.delete(oldestKey);
         return {
           sessionId: oldestEntry.sessionId,
+          cwd: resolveSessionCwd(oldestEntry.cwd || this.cwd),
           modelValue: oldestEntry.modelValue || "",
           slotTurns: Number(oldestEntry.slotTurns) || 0,
           slept: Boolean(oldestEntry.slept),
