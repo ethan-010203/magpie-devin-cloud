@@ -1,3 +1,10 @@
+## [0.8.9](https://github.com/ethan-010203/magpie-devin-cloud/compare/v0.8.8...v0.8.9) (2026-12-25)
+
+
+### Bug Fixes
+
+* 保留省略 content 的 ACP 回放消息内容 ([1342921](https://github.com/ethan-010203/magpie-devin-cloud/commit/134292131437c752e904a3c3fe2e49bc4318dc1e))
+
 ## [0.8.8](https://github.com/ethan-010203/magpie-devin-cloud/compare/v0.8.7...v0.8.8) (2026-12-25)
 
 
