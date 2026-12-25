@@ -13,15 +13,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { evaluatePrPolicy, parseUnifiedDiff } from "./pr-policy-gate.mjs";
 import { extractJsonObject, fetchBotCommentBodies } from "./pr-review-gate.mjs";
+import { QUOTA_PAGE_SIZE, evaluateTriageQuota } from "./quota.mjs";
+
+export { evaluateTriageQuota };
 
 const ISSUE_MARKER_PREFIX = "<!-- magpie-codex-issue:num=";
 const SKIP_LABELS = new Set(["needs-human", "wontfix", "no-autofix", "duplicate", "invalid"]);
-
-const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
-const QUOTA_WINDOW_MS = 24 * 60 * 60 * 1000;
-const QUOTA_PAGE_SIZE = 100;
-const MAX_ISSUES_PER_AUTHOR = 3;
-const MAX_ISSUES_PER_REPO = 20;
 
 function requiredEnv(name) {
   const value = String(process.env[name] || "").trim();
@@ -90,41 +87,13 @@ function buildFilesListFromDiff(diffText) {
   const sections = parseUnifiedDiff(diffText);
   return sections.map((s) => ({
     filename: s.path,
+    previous_filename: s.oldPath,
     status: "modified",
     additions: s.added.length,
     deletions: s.removed.length,
     changes: s.added.length + s.removed.length,
     patch: `@@ +${s.added.length} -${s.removed.length} @@`,
   }));
-}
-
-// Limits paid Codex runs triggered by the public. Ranking by issue number keeps
-// the result stable when many issues are opened at the same time.
-export function evaluateTriageQuota(issue, recentIssues) {
-  if (TRUSTED_ASSOCIATIONS.has(issue.author_association)) return { allowed: true, reason: "trusted author" };
-  const list = Array.isArray(recentIssues) ? recentIssues : [];
-  const cutoff = Date.parse(issue.created_at) - QUOTA_WINDOW_MS;
-  const inWindow = (item) => Date.parse(item.created_at) > cutoff;
-  if (list.length >= QUOTA_PAGE_SIZE && list.every(inWindow)) {
-    return { allowed: false, reason: "too many recent issues to count" };
-  }
-
-  const counts = new Map();
-  for (const item of new Map([...list, issue].map((i) => [i.number, i])).values()) {
-    if (item.pull_request || item.number > issue.number || !inWindow(item)) continue;
-    if (item.user?.type === "Bot" || TRUSTED_ASSOCIATIONS.has(item.author_association)) continue;
-    const login = String(item.user?.login || "");
-    counts.set(login, (counts.get(login) || 0) + 1);
-  }
-  if (counts.get(String(issue.user?.login || "")) > MAX_ISSUES_PER_AUTHOR) {
-    return { allowed: false, reason: `author exceeded ${MAX_ISSUES_PER_AUTHOR} issues in 24h` };
-  }
-  // Cap each author's share so one spammer cannot use up the whole repo quota.
-  const total = [...counts.values()].reduce((sum, n) => sum + Math.min(n, MAX_ISSUES_PER_AUTHOR), 0);
-  if (total > MAX_ISSUES_PER_REPO) {
-    return { allowed: false, reason: `repository exceeded ${MAX_ISSUES_PER_REPO} issues in 24h` };
-  }
-  return { allowed: true, reason: "within quota" };
 }
 
 async function runPrepare() {
@@ -240,7 +209,7 @@ async function reportTriageFailure({ repo, issueNumber, model, token, error }) {
 export async function runApply() {
   const token = requiredEnv("GITHUB_TOKEN");
   const repo = requiredEnv("GITHUB_REPOSITORY");
-  const model = String(process.env.CODEX_MODEL || "gpt-6.2-sol").trim();
+  const model = String(process.env.CODEX_MODEL || "gpt-6.3-astra").trim();
   const issueContextDir = String(process.env.ISSUE_CONTEXT_DIR || "codex-issue-input").trim();
   const codexOutDir = String(process.env.CODEX_ISSUE_OUT_DIR || "/tmp/codex-issue-out").trim();
   const prContextDir = String(process.env.PR_CONTEXT_DIR || "codex-pr-input").trim();

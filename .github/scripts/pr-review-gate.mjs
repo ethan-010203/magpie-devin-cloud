@@ -9,9 +9,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { evaluatePrPolicy, parseUnifiedDiff } from "./pr-policy-gate.mjs";
+import { QUOTA_PAGE_SIZE, evaluateReviewQuota } from "./quota.mjs";
 
 const REVIEW_MARKER_PREFIX = "<!-- magpie-codex-review:sha=";
 const CI_MARKER_PREFIX = "<!-- magpie-codex-ci:sha=";
+const QUOTA_MARKER = "<!-- magpie-codex-quota -->";
 const MAX_DIFF_FOR_CODEX_BYTES = 180_000;
 
 function requiredEnv(name) {
@@ -68,7 +70,8 @@ export function extractJsonObject(rawText) {
       // Try next candidate.
     }
   }
-  throw new Error(`Codex output was not valid JSON (preview: ${text.slice(0, 200)})`);
+  // This message is posted publicly, so it must not quote the output.
+  throw new Error("Codex output was not valid JSON");
 }
 
 export function normalizeCodexReview(raw) {
@@ -320,7 +323,7 @@ async function loadMergePolicy(repo, meta, token) {
 async function runPrepare() {
   const token = requiredEnv("GITHUB_TOKEN");
   const repo = requiredEnv("GITHUB_REPOSITORY");
-  const model = String(process.env.CODEX_MODEL || "gpt-6.2-sol").trim();
+  const model = String(process.env.CODEX_MODEL || "gpt-6.3-astra").trim();
   const outDir = String(process.env.PR_CONTEXT_DIR || "codex-pr-input").trim();
 
   const pr = await resolveTargetPr(repo, token);
@@ -381,6 +384,35 @@ async function runPrepare() {
     return;
   }
 
+  // A manual run names the PR explicitly and skips the quota.
+  if (!Number(process.env.PR_NUMBER || 0)) {
+    const recentPrs = await githubApi(
+      `/repos/${repo}/pulls?state=all&sort=created&direction=desc&per_page=${QUOTA_PAGE_SIZE}`,
+      { token },
+    );
+    const reviewCount = comments.filter((body) => body.includes(REVIEW_MARKER_PREFIX)).length;
+    const quota = evaluateReviewQuota(pr, recentPrs, reviewCount);
+    if (!quota.allowed) {
+      console.log(`PR #${pr.number} skipped: ${quota.reason}.`);
+      if (!comments.some((body) => body.includes(QUOTA_MARKER))) {
+        await githubApi(`/repos/${repo}/issues/${pr.number}/comments`, {
+          method: "POST",
+          body: {
+            body: [
+              QUOTA_MARKER,
+              "## 🤖 Codex 自动审查已暂停",
+              "",
+              `已达到自动审查的次数上限（${quota.reason}）。维护者可以手动运行 “Codex PR Review & Auto-Merge” 工作流来审查这个 PR。`,
+            ].join("\n"),
+          },
+          token,
+        });
+      }
+      writeGithubOutput("should_review", "false");
+      return;
+    }
+  }
+
   const files = await githubApi(`/repos/${repo}/pulls/${pr.number}/files?per_page=100`, { token });
   const diff = await githubApi(`/repos/${repo}/pulls/${pr.number}`, {
     accept: "application/vnd.github.v3.diff",
@@ -430,7 +462,7 @@ async function runPrepare() {
 async function runFinalize() {
   const token = requiredEnv("GITHUB_TOKEN");
   const repo = requiredEnv("GITHUB_REPOSITORY");
-  const model = String(process.env.CODEX_MODEL || "gpt-6.2-sol").trim();
+  const model = String(process.env.CODEX_MODEL || "gpt-6.3-astra").trim();
   const autoMergeEnabled = process.env.AUTO_MERGE === "true";
   const contextDir = String(process.env.PR_CONTEXT_DIR || "codex-pr-input").trim();
   const codexOutputPath = String(process.env.CODEX_OUTPUT_PATH || "/tmp/codex-review-result.json").trim();

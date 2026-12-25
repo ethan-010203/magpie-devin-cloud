@@ -200,3 +200,47 @@ test("a failed Codex triage leaves a receipt and needs-human on the issue", asyn
     Object.assign(process.env, originalEnv);
   }
 });
+
+test("policy gate blocks install scripts, protected renames and disguised diff lines", async () => {
+  const { evaluatePrPolicy } = await import("../.github/scripts/pr-policy-gate.mjs");
+  const violations = (filename, body, extra = {}, header = `diff --git a/${filename} b/${filename}`) =>
+    evaluatePrPolicy({
+      pr: { state: "open" },
+      files: [{ filename, status: "modified", changes: 1, patch: "@@", ...extra }],
+      diff: [header, `--- a/${filename}`, `+++ b/${filename}`, "@@ -1,1 +1,3 @@", ...body, ""].join("\n"),
+    }).violations.join("\n");
+
+  assert.equal(violations("cloud-client.mjs", ["+const a = 1;"]), "");
+  assert.match(violations("package.json", ['+    "postinstall": "node x.mjs",']), /Protected path "package\.json"/);
+  assert.match(
+    violations("login.mjs", ["+const a = 1;"], { status: "renamed", previous_filename: "devin-oauth.mjs" }),
+    /Protected path "devin-oauth\.mjs"/,
+  );
+  assert.match(violations("index.mjs", ["+++ b/test/x.mjs", "+eval(input);"]), /dynamic eval/);
+  assert.match(violations("index.mjs", ["+*/ eval(input);"]), /dynamic eval/);
+  assert.match(
+    violations("index.mjs", ["+const a = 1;"], {}, 'diff --git "a/\\303\\251.mjs" "b/\\303\\251.mjs"'),
+    /cannot parse/,
+  );
+});
+
+test("public PR authors have a review quota while trusted authors and bots do not", async () => {
+  const { evaluateReviewQuota } = await import("../.github/scripts/quota.mjs");
+  const pr = (number, association = "CONTRIBUTOR", type = "User") => ({
+    number,
+    created_at: "2026-01-01T00:00:00Z",
+    author_association: association,
+    user: { login: "someone", type },
+  });
+  const recent = [1, 2, 3, 4].map((number) => pr(number));
+  assert.equal(evaluateReviewQuota(pr(3), recent, 9).allowed, true);
+  assert.equal(evaluateReviewQuota(pr(4), recent, 0).allowed, false);
+  assert.equal(evaluateReviewQuota(pr(1), recent, 10).allowed, false);
+  assert.equal(evaluateReviewQuota(pr(4, "OWNER"), recent, 99).allowed, true);
+  assert.equal(evaluateReviewQuota(pr(4, "NONE", "Bot"), recent, 99).allowed, true);
+});
+
+test("unparseable Codex output is not quoted in the error", async () => {
+  const { extractJsonObject } = await import("../.github/scripts/pr-review-gate.mjs");
+  assert.throws(() => extractJsonObject("private-output"), (err) => !err.message.includes("private-output"));
+});
