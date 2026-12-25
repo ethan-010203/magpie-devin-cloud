@@ -1,3 +1,10 @@
+## [0.8.12](https://github.com/ethan-010203/magpie-devin-cloud/compare/v0.8.11...v0.8.12) (2026-12-25)
+
+
+### Bug Fixes
+
+* drop permanently inaccessible stale session IDs during bulkArchive and add Magpie Discover metadata ([61514f4](https://github.com/ethan-010203/magpie-devin-cloud/commit/61514f4bf1c80764631f0fa7811e2e80bf7b3206))
+
 ## [0.8.11](https://github.com/ethan-010203/magpie-devin-cloud/compare/v0.8.10...v0.8.11) (2026-12-25)
 
 
