@@ -1,3 +1,12 @@
+## [0.8.10](https://github.com/ethan-010203/magpie-devin-cloud/compare/v0.8.9...v0.8.10) (2026-12-25)
+
+
+### Bug Fixes
+
+* do not migrate pending archive IDs without a known workspace ([4dc1f80](https://github.com/ethan-010203/magpie-devin-cloud/commit/4dc1f8066e443f5681ee792098e600d4867ea560))
+* isolate Devin session cache by workspace cwd ([07fe81f](https://github.com/ethan-010203/magpie-devin-cloud/commit/07fe81f8742280cb688862b1f3aee874144924f1))
+* migrate same-workspace sessions from the pre-cwd cache ([7ecd7bb](https://github.com/ethan-010203/magpie-devin-cloud/commit/7ecd7bb76d321e3a5f465daa45cdbd5fad210897))
+
 ## [0.8.9](https://github.com/ethan-010203/magpie-devin-cloud/compare/v0.8.8...v0.8.9) (2026-12-25)
 
 
