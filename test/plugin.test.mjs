@@ -2606,3 +2606,129 @@ test("issue automation gate normalizes triage categories and enforces Convention
   assert.equal(ensureConventionalPrTitle("handle empty chunk", 12), "fix: handle empty chunk");
   assert.equal(ensureConventionalPrTitle("", 12), "fix: resolve issue #12");
 });
+
+test("prompt updates received before the prompt response are preserved", async () => {
+  const client = new DevinCloudClient({ token: "dummy", orgId: "org-test", sessionStorePath: null });
+  const sessionId = "sess_pre_ack";
+  const emitted = [];
+  let ws;
+  const deliver = (message) => client._onMessage(ws, { data: JSON.stringify({ jsonrpc: "2.0", ...message }) });
+  ws = {
+    readyState: 1,
+    send(raw) {
+      const request = JSON.parse(raw);
+      if (request.method !== "session/prompt") return;
+      queueMicrotask(() => {
+        deliver({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", messageId: "m1", content: { type: "text", text: "first " } } } });
+        deliver({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_thought_chunk", messageId: "t1", content: { type: "text", text: "thinking" } } } });
+        deliver({ id: request.id, result: { messageId: "u1" } });
+        deliver({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", messageId: "m1", content: { type: "text", text: "second" } } } });
+        deliver({ method: "session/update", params: { sessionId, update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" } } });
+      });
+    },
+    close() {},
+  };
+  client.ws = ws;
+  client.initialized = true;
+  try {
+    const result = await client._promptOnSession({ sessionId, promptText: "hi", onText: (chunk) => emitted.push(chunk), timeoutMs: 5000 });
+    assert.equal(result.text, "first second");
+    assert.equal(emitted.join(""), "first second");
+    assert.equal(result.thought, "thinking");
+  } finally {
+    client.close();
+  }
+});
+
+async function promptWithFrames(frames, options = {}) {
+  const client = new DevinCloudClient({ token: "dummy", orgId: "org-test", sessionStorePath: null });
+  const sessionId = "sess_early_output";
+  const emitted = [];
+  let ws;
+  const deliver = (message) => client._onMessage(ws, { data: JSON.stringify({ jsonrpc: "2.0", ...message }) });
+  ws = {
+    readyState: 1,
+    send(raw) {
+      const request = JSON.parse(raw);
+      if (request.method !== "session/prompt") return;
+      queueMicrotask(() => {
+        for (const frame of frames) {
+          if (frame.sessionUpdate) deliver({ method: "session/update", params: { sessionId, update: frame } });
+          else deliver({ id: request.id, ...frame });
+        }
+      });
+    },
+    close() {},
+  };
+  client.ws = ws;
+  client.initialized = true;
+  try {
+    const outcome = await client
+      ._promptOnSession({ sessionId, promptText: "hi", onText: (chunk) => emitted.push(chunk), timeoutMs: 2000, ...options })
+      .then((result) => ({ result }), (error) => ({ error }));
+    return { ...outcome, emitted: emitted.join("") };
+  } finally {
+    client.close();
+  }
+}
+
+const textFrame = (sessionUpdate, messageId, text) => ({ sessionUpdate, messageId, content: { type: "text", text } });
+const idleFrame = { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" };
+const promptAck = { result: { messageId: "u1" } };
+
+test("late output and idle from the previous turn do not leak into or finish the next turn", async () => {
+  const { result, emitted } = await promptWithFrames([
+    textFrame("agent_message", "old", "old answer"),
+    textFrame("agent_thought", "old-thought", "old thought"),
+    idleFrame,
+    promptAck,
+    textFrame("agent_message_chunk", "new", "new answer"),
+    idleFrame,
+  ]);
+  assert.equal(result?.text, "new answer");
+  assert.equal(result?.thought, "");
+  assert.equal(emitted, "new answer");
+});
+
+test("output that precedes the current user message is not part of the turn", async () => {
+  const { result, emitted } = await promptWithFrames([
+    textFrame("agent_message", "old", "old answer"),
+    { sessionUpdate: "user_message", messageId: "u1" },
+    promptAck,
+    textFrame("agent_message_chunk", "new", "new answer"),
+    idleFrame,
+  ]);
+  assert.equal(result?.text, "new answer");
+  assert.equal(emitted, "new answer");
+});
+
+test("early output with an already seen message ID is skipped", async () => {
+  const { result, emitted } = await promptWithFrames(
+    [textFrame("agent_message", "old", "old answer"), promptAck, textFrame("agent_message_chunk", "new", "new answer"), idleFrame],
+    { priorMessageIds: new Set(["old"]) },
+  );
+  assert.equal(result?.text, "new answer");
+  assert.equal(emitted, "new answer");
+});
+
+test("early output is kept in order when the agent starts working before the prompt response", async () => {
+  const { result, emitted } = await promptWithFrames([
+    textFrame("agent_message_chunk", "m1", "one "),
+    { sessionUpdate: "state_update", state: "running" },
+    textFrame("agent_message_chunk", "m1", "two "),
+    promptAck,
+    textFrame("agent_message_chunk", "m1", "three"),
+    idleFrame,
+  ]);
+  assert.equal(result?.text, "one two three");
+  assert.equal(emitted, "one two three");
+});
+
+test("early output is not emitted when the prompt is rejected", async () => {
+  const { error, emitted } = await promptWithFrames([
+    textFrame("agent_message_chunk", "old", "old answer"),
+    { error: { code: -32001, message: "concurrent session limit" } },
+  ]);
+  assert.ok(error);
+  assert.equal(emitted, "");
+});

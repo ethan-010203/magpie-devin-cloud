@@ -1372,7 +1372,8 @@ export class DevinCloudClient {
     });
   }
 
-  _rpcWithHandle(method, params, timeoutMs = 30000) {
+  // `onResult` runs synchronously, before any later frame is handled.
+  _rpcWithHandle(method, params, timeoutMs = 30000, onResult = null) {
     let rpcId = null;
     const promise = new Promise((resolve, reject) => {
       if (!isOpen(this.ws)) {
@@ -1395,7 +1396,10 @@ export class DevinCloudClient {
         resolveMessage: (message) => {
           if (timer) clearTimeout(timer);
           if (message.error !== undefined) reject(rpcError(method, message.error));
-          else resolve(message.result);
+          else {
+            onResult?.(message.result);
+            resolve(message.result);
+          }
         },
         reject: (error) => {
           if (timer) clearTimeout(timer);
@@ -1846,6 +1850,8 @@ export class DevinCloudClient {
       let initialResolved = false;
       let nativePaused = false;
       let promptAccepted = false;
+      let promptAcked = false;
+      const earlyOutput = [];
       let pendingIdleStopReason = null;
       let started = false;
       let sawWorking = false;
@@ -2138,6 +2144,18 @@ export class DevinCloudClient {
         }
       };
 
+      const applyOutput = (update) => {
+        const kind = update.sessionUpdate;
+        if (kind === "agent_message_chunk") handleAgentUpdate(update, true);
+        else if (kind === "agent_message") handleAgentUpdate(update, false);
+        else if (kind === "agent_thought_chunk") handleThoughtUpdate(update, true);
+        else if (kind === "agent_thought") handleThoughtUpdate(update, false);
+      };
+
+      const flushEarlyOutput = () => {
+        for (const update of earlyOutput.splice(0)) applyOutput(update);
+      };
+
       const pauseForNativeCall = () => {
         if (nativePaused || initialResolved || settled) return;
         nativePaused = true;
@@ -2296,6 +2314,7 @@ export class DevinCloudClient {
             return;
           }
           if (eventType === "status_update" && statusEnum === "working") {
+            flushEarlyOutput();
             started = true;
             sawWorking = true;
             if (resumeAttempts > 0 && !replaying) {
@@ -2316,6 +2335,8 @@ export class DevinCloudClient {
               return;
             }
             if (rawUserId && !turnUserMessageId) turnUserMessageId = rawUserId;
+            // Anything buffered before our own prompt belongs to an earlier turn.
+            earlyOutput.length = 0;
             started = true;
             return;
           }
@@ -2327,12 +2348,21 @@ export class DevinCloudClient {
             return;
           }
           if (replaying && kind === "state_update") return;
-          // Ignore any trailing events from the previous turn (e.g., finalized
-          // `agent_message` or `state_update: idle` arriving right after the
-          // prior turn resolved) until this turn's prompt has been accepted or
-          // echoed back by the server.
-          if (!started && !promptAccepted) {
-            if (kind === "state_update" && update.state && update.state !== "idle") {
+          // ACP permits output before the `session/prompt` response, but output
+          // here may also trail from the previous turn. Buffer it until this
+          // turn is confirmed; an idle first means it was the previous turn's.
+          if (!started && !promptAccepted && !promptAcked) {
+            if (
+              kind === "agent_message_chunk" ||
+              kind === "agent_message" ||
+              kind === "agent_thought_chunk" ||
+              kind === "agent_thought"
+            ) {
+              earlyOutput.push(update);
+            } else if (kind === "state_update" && update.state === "idle") {
+              earlyOutput.length = 0;
+            } else if (kind === "state_update" && update.state) {
+              flushEarlyOutput();
               started = true;
             }
             return;
@@ -2376,10 +2406,7 @@ export class DevinCloudClient {
               clearPostResumeSettleTimer();
             }
           }
-          if (kind === "agent_message_chunk") handleAgentUpdate(update, true);
-          else if (kind === "agent_message") handleAgentUpdate(update, false);
-          else if (kind === "agent_thought_chunk") handleThoughtUpdate(update, true);
-          else if (kind === "agent_thought") handleThoughtUpdate(update, false);
+          applyOutput(update);
         },
         nativeCall,
         setOnText: (callback) => {
@@ -2410,7 +2437,10 @@ export class DevinCloudClient {
       // Turn liveness is governed solely by `activityTimer` (reset on every
       // `session/update` and disabled when `timeoutMs === 0`), avoiding any
       // conflict with a fixed non-resettable RPC timeout on long goals.
-      const handle = this._rpcWithHandle("session/prompt", { sessionId, prompt }, 0);
+      const handle = this._rpcWithHandle("session/prompt", { sessionId, prompt }, 0, () => {
+        promptAcked = true;
+        if (!settled) flushEarlyOutput();
+      });
       promptRpcHandle = handle;
       handle.promise
         .then((result) => {
@@ -2419,6 +2449,7 @@ export class DevinCloudClient {
           if (promptRpcHandle !== handle) return;
           promptRpcHandle = null;
           promptAccepted = true;
+          if (!settled) flushEarlyOutput();
           armActivityTimer();
           if (!settled && pendingIdleStopReason !== null) {
             const reason = pendingIdleStopReason;
