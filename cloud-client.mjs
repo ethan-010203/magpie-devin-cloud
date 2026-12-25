@@ -2327,11 +2327,17 @@ export class DevinCloudClient {
             return;
           }
           if (replaying && kind === "state_update") return;
-          // Ignore any trailing events from the previous turn (e.g., finalized
-          // `agent_message` or `state_update: idle` arriving right after the
-          // prior turn resolved) until this turn's prompt has been accepted or
-          // echoed back by the server.
-          if (!started && !promptAccepted) {
+          // ACP permits response updates to arrive before the
+          // `session/prompt` response. Handle message and thought updates
+          // below even while promptAccepted is false so their first chunks are
+          // not lost. State updates still use the guard below to avoid
+          // attributing a trailing idle event to this turn.
+          const isResponseUpdate =
+            kind === "agent_message_chunk" ||
+            kind === "agent_message" ||
+            kind === "agent_thought_chunk" ||
+            kind === "agent_thought";
+          if (!started && !promptAccepted && !isResponseUpdate) {
             if (kind === "state_update" && update.state && update.state !== "idle") {
               started = true;
             }

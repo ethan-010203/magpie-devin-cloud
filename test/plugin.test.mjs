@@ -2606,3 +2606,36 @@ test("issue automation gate normalizes triage categories and enforces Convention
   assert.equal(ensureConventionalPrTitle("handle empty chunk", 12), "fix: handle empty chunk");
   assert.equal(ensureConventionalPrTitle("", 12), "fix: resolve issue #12");
 });
+
+test("prompt updates received before the prompt response are preserved", async () => {
+  const client = new DevinCloudClient({ token: "dummy", orgId: "org-test", sessionStorePath: null });
+  const sessionId = "sess_pre_ack";
+  const emitted = [];
+  let ws;
+  const deliver = (message) => client._onMessage(ws, { data: JSON.stringify({ jsonrpc: "2.0", ...message }) });
+  ws = {
+    readyState: 1,
+    send(raw) {
+      const request = JSON.parse(raw);
+      if (request.method !== "session/prompt") return;
+      queueMicrotask(() => {
+        deliver({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", messageId: "m1", content: { type: "text", text: "first " } } } });
+        deliver({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_thought_chunk", messageId: "t1", content: { type: "text", text: "thinking" } } } });
+        deliver({ id: request.id, result: { messageId: "u1" } });
+        deliver({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", messageId: "m1", content: { type: "text", text: "second" } } } });
+        deliver({ method: "session/update", params: { sessionId, update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" } } });
+      });
+    },
+    close() {},
+  };
+  client.ws = ws;
+  client.initialized = true;
+  try {
+    const result = await client._promptOnSession({ sessionId, promptText: "hi", onText: (chunk) => emitted.push(chunk), timeoutMs: 5000 });
+    assert.equal(result.text, "first second");
+    assert.equal(emitted.join(""), "first second");
+    assert.equal(result.thought, "thinking");
+  } finally {
+    client.close();
+  }
+});
