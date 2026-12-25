@@ -56,7 +56,7 @@ jobs:
           EXPECTED_HEAD_SHA: ${{ github.event.workflow_run.head_sha || '' }}
           CI_CONCLUSION: ${{ github.event.workflow_run.conclusion || 'success' }}
           CODEX_MODEL: ${{ vars.CODEX_MODEL || 'gpt-6.2-sol' }}
-          PR_CONTEXT_DIR: .codex-pr-input
+          PR_CONTEXT_DIR: codex-pr-input
         run: node .github/scripts/pr-review-gate.mjs prepare
 
       - name: Upload untrusted PR context artifact for read-only Codex review
@@ -64,7 +64,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: pr-context-${{ steps.prepare.outputs.pr_number }}-${{ steps.prepare.outputs.head_sha }}
-          path: .codex-pr-input/
+          path: codex-pr-input/
           retention-days: 1
 
   codex-review:
@@ -86,7 +86,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: pr-context-${{ needs.prepare-and-policy.outputs.pr_number }}-${{ needs.prepare-and-policy.outputs.head_sha }}
-          path: .codex-pr-input
+          path: codex-pr-input
 
       - name: Run OpenAI Codex Review (gpt-6.2-sol via codex.surf)
         id: run_codex
@@ -141,7 +141,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: pr-context-${{ needs.prepare-and-policy.outputs.pr_number }}-${{ needs.prepare-and-policy.outputs.head_sha }}
-          path: .codex-pr-input
+          path: codex-pr-input
 
       - name: Download Codex review output artifact
         uses: actions/download-artifact@v4
@@ -158,7 +158,7 @@ jobs:
           CI_CONCLUSION: ${{ github.event.workflow_run.conclusion || 'success' }}
           CODEX_MODEL: ${{ vars.CODEX_MODEL || 'gpt-6.2-sol' }}
           AUTO_MERGE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.auto_merge) || 'true' }}
-          PR_CONTEXT_DIR: .codex-pr-input
+          PR_CONTEXT_DIR: codex-pr-input
           CODEX_OUTPUT_PATH: /tmp/codex-out/codex-review-result.json
         run: node .github/scripts/pr-review-gate.mjs finalize
 

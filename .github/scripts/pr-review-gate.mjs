@@ -217,7 +217,7 @@ async function runPrepare() {
   const repo = requiredEnv("GITHUB_REPOSITORY");
   const ciConclusion = String(process.env.CI_CONCLUSION || "success").trim();
   const model = String(process.env.CODEX_MODEL || "gpt-6.2-sol").trim();
-  const outDir = String(process.env.PR_CONTEXT_DIR || ".codex-pr-input").trim();
+  const outDir = String(process.env.PR_CONTEXT_DIR || "codex-pr-input").trim();
 
   const pr = await resolveTargetPr(repo, token);
   if (!pr || pr.state !== "open") {
@@ -316,7 +316,7 @@ async function runFinalize() {
   const ciConclusion = String(process.env.CI_CONCLUSION || "success").trim();
   const model = String(process.env.CODEX_MODEL || "gpt-6.2-sol").trim();
   const autoMergeEnabled = process.env.AUTO_MERGE !== "false";
-  const contextDir = String(process.env.PR_CONTEXT_DIR || ".codex-pr-input").trim();
+  const contextDir = String(process.env.PR_CONTEXT_DIR || "codex-pr-input").trim();
   const codexOutputPath = String(process.env.CODEX_OUTPUT_PATH || "/tmp/codex-review-result.json").trim();
 
   const meta = JSON.parse(fs.readFileSync(path.join(contextDir, "pr-meta.json"), "utf8"));
