@@ -1869,6 +1869,8 @@ export class DevinCloudClient {
       let promptRpcHandle = null;
       let resumeAttempts = 0;
       let resuming = false;
+      let reconnecting = false;
+      let resumeInterruptedBy = null;
       let sawPostResumeActivity = false;
       let replaying = false;
       let replayPending = false;
@@ -2221,14 +2223,20 @@ export class DevinCloudClient {
         const hasEmittedContent = Boolean(gotMessage || allText || allThought);
         if (
           settled ||
-          resuming ||
           (nativeMcp && nativeCalls.length > 0) ||
           !hasEmittedContent ||
-          resumeAttempts >= MAX_MIDSTREAM_RESUME_ATTEMPTS ||
           signal?.aborted ||
           this.closedByUser
         ) {
           return false;
+        }
+        // connect() retries dropped sockets itself, so they cost no resume attempt.
+        if (reconnecting) return true;
+        if (resumeAttempts >= MAX_MIDSTREAM_RESUME_ATTEMPTS) return false;
+        if (resuming) {
+          // The running recovery starts the next attempt when it unwinds.
+          resumeInterruptedBy = disconnectError;
+          return true;
         }
         resumeAttempts += 1;
         resuming = true;
@@ -2243,8 +2251,17 @@ export class DevinCloudClient {
 
         void (async () => {
           try {
-            await this.connect();
+            reconnecting = true;
+            try {
+              await this.connect();
+            } finally {
+              reconnecting = false;
+            }
             if (settled || signal?.aborted || this.closedByUser) return;
+            if (!isOpen(this.ws)) {
+              resumeInterruptedBy = disconnectError;
+              return;
+            }
             const resumeSession = (replayFrom = null) => this._rpc(
               "session/resume",
               {
@@ -2258,7 +2275,7 @@ export class DevinCloudClient {
               15000,
             );
             const resumeRes = await resumeSession();
-            if (settled || signal?.aborted || this.closedByUser) return;
+            if (settled || signal?.aborted || this.closedByUser || resumeInterruptedBy) return;
             promptAccepted = true;
             armActivityTimer();
             const statusEnum = String(resumeRes?._meta?.["cognition.ai/statusEnum"] || "").toLowerCase();
@@ -2283,6 +2300,7 @@ export class DevinCloudClient {
                 finish(replayRes?.stopReason || "end_turn");
                 return;
               }
+              if (resumeInterruptedBy) return;
               if (!replayMatched && !replayStillWorking) {
                 fail(disconnectError);
               }
@@ -2290,11 +2308,14 @@ export class DevinCloudClient {
           } catch (reconnectErr) {
             replayMessages.clear();
             replayThoughts.clear();
-            fail(reconnectErr || disconnectError);
+            if (!resumeInterruptedBy) fail(reconnectErr || disconnectError);
           } finally {
             replaying = false;
             replayPending = false;
             resuming = false;
+            const interruptedBy = resumeInterruptedBy;
+            resumeInterruptedBy = null;
+            if (interruptedBy && !settled && !onDisconnect(interruptedBy)) fail(interruptedBy);
           }
         })();
         return true;
