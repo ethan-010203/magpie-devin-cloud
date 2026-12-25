@@ -540,6 +540,10 @@ function resolveSessionCwd(value = "") {
   // so local user home directories / process.cwd() are never leaked to Devin
   // Cloud or persisted to disk unless MAGPIE_DEVIN_CLOUD_CWD is explicitly set.
   if (!raw) return "/";
+  // ACP runs in Devin's POSIX environment. Preserve POSIX absolute paths when
+  // the plugin itself runs on Windows, where path.resolve("/workspace") would
+  // otherwise convert them to a local drive path.
+  if (raw.startsWith("/")) return path.posix.normalize(raw);
   return path.resolve(raw);
 }
 

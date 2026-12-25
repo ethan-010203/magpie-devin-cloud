@@ -2060,6 +2060,34 @@ test("v0.8.2: session/new defaults cwd to '/' (no local path leak) and honors ex
   }
 });
 
+test("session/new sends POSIX cwd unchanged when the plugin runs on Windows", async (t) => {
+  const { default: path } = await import("node:path");
+  t.mock.method(path, "resolve", path.win32.resolve);
+  const savedCwd = process.env.MAGPIE_DEVIN_CLOUD_CWD;
+  t.after(() => {
+    if (savedCwd === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_CWD;
+    else process.env.MAGPIE_DEVIN_CLOUD_CWD = savedCwd;
+  });
+
+  for (const [configured, expected] of [
+    [undefined, "/"],
+    ["/workspace", "/workspace"],
+    ["/workspace/../repo", "/repo"],
+    ["C:\\project", "C:\\project"],
+  ]) {
+    if (configured === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_CWD;
+    else process.env.MAGPIE_DEVIN_CLOUD_CWD = configured;
+    const client = new DevinCloudClient({ token: "dummy", orgId: "org-test", sessionStorePath: null });
+    const sent = [];
+    client._rpc = async (method, params) => {
+      if (method === "session/new") sent.push(params.cwd);
+      return { sessionId: "sess-test", configOptions: [] };
+    };
+    await client.createSession();
+    assert.deepEqual(sent, [expected]);
+  }
+});
+
 test("v0.8.2: mid-stream resume replays a completed offline turn without duplicating the prefix", async () => {
   const client = new DevinCloudClient({
     token: "dummy",
