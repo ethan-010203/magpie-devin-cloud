@@ -534,7 +534,7 @@ function defaultTurnTimeoutMs() {
   return Number.isFinite(v) && v >= 0 ? v : DEFAULT_TURN_TIMEOUT_MS;
 }
 
-export function resolveSessionCwd(value = "") {
+function resolveSessionCwd(value = "") {
   const raw = String(value || process.env.MAGPIE_DEVIN_CLOUD_CWD || "").trim();
   // Default to "/" (valid POSIX absolute path for Devin's cloud Linux sandbox)
   // so local user home directories / process.cwd() are never leaked to Devin
