@@ -1,6 +1,6 @@
 ---
 name: 问题反馈 / Bug Report
-about: 反馈插件缺陷或提出改进建议（维护者确认后会启动 Codex 自动分诊与修复）
+about: 反馈插件缺陷或提出改进建议（提交后将触发 Codex 自动分诊与修复流水线）
 title: "[Bug] "
 labels: ""
 ---

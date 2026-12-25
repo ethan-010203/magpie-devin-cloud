@@ -2,7 +2,7 @@ name: Codex Issue Triage & Auto-Fix
 
 on:
   issues:
-    types: [labeled]
+    types: [opened, labeled]
   workflow_dispatch:
     inputs:
       issue_number:
@@ -17,13 +17,16 @@ on:
 
 concurrency:
   # Unrelated labels get their own group so they cannot cancel a queued autofix run.
-  group: issue-autofix-${{ github.event.issue.number || inputs.issue_number }}${{ github.event_name == 'issues' && github.event.label.name != 'codex-autofix' && format('-ignored-{0}', github.run_id) || '' }}
+  group: issue-autofix-${{ github.event.issue.number || inputs.issue_number }}${{ github.event.action == 'labeled' && github.event.label.name != 'codex-autofix' && format('-ignored-{0}', github.run_id) || '' }}
   cancel-in-progress: false
 
 jobs:
   prepare-issue:
-    # Only maintainers can apply labels, so strangers cannot spend the Codex quota.
-    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'codex-autofix'
+    # New issues run within the quota in issue-gate.mjs; a maintainer's label skips it.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.action == 'opened' ||
+      github.event.label.name == 'codex-autofix'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -49,6 +52,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
+          ISSUE_TRIGGER: ${{ github.event.action == 'opened' && 'opened' || 'approved' }}
           ISSUE_CONTEXT_DIR: codex-issue-input
         run: node .github/scripts/issue-gate.mjs prepare
 

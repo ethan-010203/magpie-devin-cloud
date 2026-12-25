@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
+import { evaluateTriageQuota } from "../.github/scripts/issue-gate.mjs";
 import { decideAutoMerge, evaluateCiRuns, evaluateMergeSnapshot } from "../.github/scripts/pr-review-gate.mjs";
 
 const SHA = "a".repeat(40);
@@ -40,7 +41,7 @@ test("merge snapshot re-check honors labels, drafts and commits changed during r
   assert.equal(check({ base: { ref: "dev" } }).passed, false);
 });
 
-test("workflows never assume CI success, default to manual merge, and gate Codex behind a label", () => {
+test("workflows never assume CI success, default to manual merge, and rate-limit public issues", () => {
   for (const name of ["pr-review-automerge.yml", "issue-triage-autofix.yml"]) {
     const text = readWorkflow(name);
     assert.ok(!text.includes("CI_CONCLUSION"), name);
@@ -48,7 +49,8 @@ test("workflows never assume CI success, default to manual merge, and gate Codex
     assert.ok(!text.includes("default: true"), name);
   }
   const issueWorkflow = readWorkflow("issue-triage-autofix.yml");
-  assert.ok(issueWorkflow.includes("types: [labeled]"));
+  assert.ok(issueWorkflow.includes("types: [opened, labeled]"));
+  assert.ok(issueWorkflow.includes("ISSUE_TRIGGER: ${{ github.event.action == 'opened' && 'opened' || 'approved' }}"));
   assert.ok(issueWorkflow.includes("github.event.label.name == 'codex-autofix'"));
 });
 
@@ -60,4 +62,33 @@ test("external actions are pinned to full SHAs and release tools install from th
     }
   }
   assert.ok(readWorkflow("release-core.yml").includes("npm ci --ignore-scripts"));
+});
+
+test("public issue quota limits each author and the repository without blocking maintainers", () => {
+  const now = Date.parse("2026-01-02T00:00:00Z");
+  const issue = (number, login, extra = {}) => ({
+    number,
+    user: { login, type: "User" },
+    author_association: "NONE",
+    created_at: new Date(now + number * 1000).toISOString(),
+    ...extra,
+  });
+  const allowed = (target, list) => evaluateTriageQuota(target, list).allowed;
+
+  const spam = Array.from({ length: 50 }, (_, i) => issue(i + 1, "spammer"));
+  assert.equal(allowed(spam[2], spam), true);
+  assert.equal(allowed(spam[3], spam), false);
+  assert.equal(allowed(issue(60, "visitor"), spam), true);
+  assert.equal(allowed(issue(60, "owner", { author_association: "OWNER" }), spam), true);
+
+  const crowd = Array.from({ length: 21 }, (_, i) => issue(i + 1, `user-${i}`));
+  assert.equal(allowed(crowd[19], crowd), true);
+  assert.equal(allowed(crowd[20], crowd), false);
+
+  const yesterday = new Date(now - 25 * 60 * 60 * 1000).toISOString();
+  const old = Array.from({ length: 5 }, (_, i) => issue(i + 1, "visitor", { created_at: yesterday }));
+  assert.equal(allowed(issue(10, "visitor"), old), true);
+
+  const flood = Array.from({ length: 100 }, (_, i) => issue(i + 1, `user-${i}`));
+  assert.equal(allowed(issue(101, "visitor"), flood), false);
 });
