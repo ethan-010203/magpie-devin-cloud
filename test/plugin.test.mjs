@@ -1621,6 +1621,45 @@ test("v0.8.0: thinking exposure respects auto/always/off, trace omits previews b
   }
 });
 
+test("native MCP OpenAI SSE preserves parallel tool-call indexes", async () => {
+  const original = DevinCloudClient.prototype.chatBridged;
+  const previousToken = process.env.MAGPIE_DEVIN_CLOUD_TOKEN;
+  const previousOrg = process.env.MAGPIE_DEVIN_CLOUD_ORG_ID;
+  process.env.MAGPIE_DEVIN_CLOUD_TOKEN = "test-native-index-token";
+  process.env.MAGPIE_DEVIN_CLOUD_ORG_ID = "test-native-index-org";
+  DevinCloudClient.prototype.chatBridged = async function ({ onToolCall }) {
+    onToolCall?.({ index: 0, id: "call_0", name: "Read", argumentsJson: '{"path":"a"}' });
+    onToolCall?.({ index: 1, id: "call_1", name: "Write", argumentsJson: '{"path":"b"}' });
+    return {
+      text: "",
+      thought: "",
+      toolCalls: [
+        { index: 0, id: "call_0", name: "Read", argumentsJson: '{"path":"a"}' },
+        { index: 1, id: "call_1", name: "Write", argumentsJson: '{"path":"b"}' },
+      ],
+      stopReason: "tool-calls",
+      sessionId: "native-index-session",
+      reusedSession: false,
+    };
+  };
+  try {
+    const response = await classicFetch("https://app.devin.ai/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "claude-opus-5.6-fast", stream: true, messages: [{ role: "user", content: "use tools" }] }),
+    });
+    const payload = await response.text();
+    const chunks = [...payload.matchAll(/data: (\{.*?\})\n\n/g)].map((m) => JSON.parse(m[1]));
+    const indexes = chunks.flatMap((chunk) => chunk.choices?.[0]?.delta?.tool_calls || []).map((call) => call.index);
+    assert.deepEqual(indexes, [0, 1]);
+  } finally {
+    DevinCloudClient.prototype.chatBridged = original;
+    if (previousToken === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_TOKEN;
+    else process.env.MAGPIE_DEVIN_CLOUD_TOKEN = previousToken;
+    if (previousOrg === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_ORG_ID;
+    else process.env.MAGPIE_DEVIN_CLOUD_ORG_ID = previousOrg;
+  }
+});
+
 test("v0.8.1 (#3): cancelling _rpcWithHandle settles its promise with AbortError instead of hanging", async () => {
   const client = new DevinCloudClient({
     token: "dummy",

@@ -2181,6 +2181,9 @@ export class DevinCloudClient {
         const requestId = String(info.requestId || `mcp-${Date.now()}-${Math.random()}`);
         const id = String(info.toolCallId || `call_dc_${requestId.replace(/[^a-zA-Z0-9_-]/g, "_")}`);
         const call = {
+          // OpenAI's streaming tool-call protocol uses a per-turn zero-based
+          // index so clients can merge argument deltas from parallel calls.
+          index: nativeCalls.length,
           id,
           toolCallId: String(info.toolCallId || ""),
           requestId,
