@@ -5,6 +5,10 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  ensureConventionalPrTitle,
+  normalizeIssueTriageResult,
+} from "../.github/scripts/issue-gate.mjs";
+import {
   evaluatePrPolicy,
   parseUnifiedDiff,
 } from "../.github/scripts/pr-policy-gate.mjs";
@@ -2438,4 +2442,32 @@ test("automation policy gate allows clean runtime PRs and blocks security redlin
     false,
   );
   assert.equal(parseUnifiedDiff(safeDiff)[0].rightLines.has(11), true);
+});
+
+test("issue automation gate normalizes triage categories and enforces Conventional Commit PR titles", () => {
+  const alreadyFixed = normalizeIssueTriageResult({
+    category: "already_fixed",
+    reply_markdown: "已修复",
+    pr_title: "",
+    pr_summary: "",
+    should_close_issue: true,
+  });
+  assert.equal(alreadyFixed.category, "already_fixed");
+  assert.equal(alreadyFixed.should_close_issue, true);
+
+  // Non-already_fixed categories can never force-close the issue directly
+  const needsHuman = normalizeIssueTriageResult({
+    category: "needs_human",
+    reply_markdown: "需要人工确认",
+    should_close_issue: true,
+  });
+  assert.equal(needsHuman.should_close_issue, false);
+
+  // Unknown category fails closed to needs_human
+  const unknown = normalizeIssueTriageResult({ category: "evil_mode" });
+  assert.equal(unknown.category, "needs_human");
+
+  assert.equal(ensureConventionalPrTitle("fix: handle empty chunk", 12), "fix: handle empty chunk");
+  assert.equal(ensureConventionalPrTitle("handle empty chunk", 12), "fix: handle empty chunk");
+  assert.equal(ensureConventionalPrTitle("", 12), "fix: resolve issue #12");
 });

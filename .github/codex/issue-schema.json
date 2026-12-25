@@ -1,0 +1,29 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "category",
+    "reply_markdown",
+    "pr_title",
+    "pr_summary",
+    "should_close_issue"
+  ],
+  "properties": {
+    "category": {
+      "type": "string",
+      "enum": ["fixed_with_pr", "already_fixed", "invalid_or_question", "needs_human"]
+    },
+    "reply_markdown": {
+      "type": "string"
+    },
+    "pr_title": {
+      "type": "string"
+    },
+    "pr_summary": {
+      "type": "string"
+    },
+    "should_close_issue": {
+      "type": "boolean"
+    }
+  }
+}

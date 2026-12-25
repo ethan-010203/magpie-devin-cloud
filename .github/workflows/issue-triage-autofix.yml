@@ -1,0 +1,282 @@
+name: Codex Issue Triage & Auto-Fix
+
+on:
+  issues:
+    types: [opened]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "Issue number to triage and auto-fix"
+        required: true
+        type: string
+      auto_merge:
+        description: "Automatically merge generated fix PR if independent review passes"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: issue-autofix-${{ github.event.issue.number || inputs.issue_number }}
+  cancel-in-progress: false
+
+jobs:
+  prepare-issue:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    outputs:
+      should_process: ${{ steps.prepare.outputs.should_process }}
+      issue_number: ${{ steps.prepare.outputs.issue_number }}
+    steps:
+      - name: Checkout trusted main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Fetch issue and check triage guards
+        id: prepare
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
+          ISSUE_CONTEXT_DIR: codex-issue-input
+        run: node .github/scripts/issue-gate.mjs prepare
+
+      - name: Upload issue context artifact
+        if: steps.prepare.outputs.should_process == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: issue-context-${{ steps.prepare.outputs.issue_number }}
+          path: codex-issue-input/
+          if-no-files-found: error
+          retention-days: 1
+
+  codex-triage-and-fix:
+    needs: prepare-issue
+    if: needs.prepare-issue.outputs.should_process == 'true'
+    runs-on: ubuntu-latest
+    # Strict least privilege: Codex gets zero GitHub write tokens and zero network
+    # inside `:workspace` sandbox; it can read repo, propose edits, and run `npm test`.
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout trusted main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download issue context artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: issue-context-${{ needs.prepare-issue.outputs.issue_number }}
+          path: codex-issue-input
+
+      - name: Run OpenAI Codex Issue Triage & Fix (gpt-6.2-sol via codex.surf)
+        id: run_codex
+        uses: openai/codex-action@v1
+        with:
+          openai-api-key: ${{ secrets.CODEX_API_KEY }}
+          responses-api-endpoint: ${{ secrets.CODEX_RESPONSES_ENDPOINT }}
+          model: ${{ vars.CODEX_MODEL || 'gpt-6.2-sol' }}
+          permission-profile: ":workspace"
+          safety-strategy: "drop-sudo"
+          allow-users: "*"
+          allow-bots: "true"
+          prompt-file: ".github/codex/issue-prompt.md"
+          output-schema-file: ".github/codex/issue-schema.json"
+          output-file: "/tmp/codex-issue-result.json"
+
+      - name: Export Codex JSON result and workspace patch
+        if: always()
+        run: |
+          mkdir -p /tmp/codex-issue-out
+          if [ -f /tmp/codex-issue-result.json ]; then
+            cp /tmp/codex-issue-result.json /tmp/codex-issue-out/result.json
+          fi
+          rm -rf codex-issue-input
+          git add -N .
+          git diff --binary > /tmp/codex-issue-out/fix.patch || true
+
+      - name: Upload Codex triage & patch artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-issue-out-${{ needs.prepare-issue.outputs.issue_number }}
+          path: /tmp/codex-issue-out/
+          if-no-files-found: warn
+          retention-days: 1
+
+  create-autofix-pr-or-reply:
+    needs: [prepare-issue, codex-triage-and-fix]
+    if: >-
+      always() &&
+      needs.prepare-issue.outputs.should_process == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    outputs:
+      created_pr: ${{ steps.apply.outputs.created_pr }}
+      pr_number: ${{ steps.apply.outputs.pr_number }}
+      head_sha: ${{ steps.apply.outputs.head_sha }}
+    steps:
+      - name: Checkout trusted main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download issue context artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: issue-context-${{ needs.prepare-issue.outputs.issue_number }}
+          path: codex-issue-input
+
+      - name: Download Codex triage & patch artifact
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: codex-issue-out-${{ needs.prepare-issue.outputs.issue_number }}
+          path: /tmp/codex-issue-out
+
+      - name: Validate security redlines, run tests, and create PR or reply to issue
+        id: apply
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          CODEX_MODEL: ${{ vars.CODEX_MODEL || 'gpt-6.2-sol' }}
+          ISSUE_CONTEXT_DIR: codex-issue-input
+          CODEX_ISSUE_OUT_DIR: /tmp/codex-issue-out
+          PR_CONTEXT_DIR: codex-pr-input
+        run: node .github/scripts/issue-gate.mjs apply
+
+      - name: Upload autofix PR context for independent read-only review
+        if: steps.apply.outputs.created_pr == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: autofix-pr-context-${{ steps.apply.outputs.pr_number }}-${{ steps.apply.outputs.head_sha }}
+          path: codex-pr-input/
+          if-no-files-found: error
+          retention-days: 1
+
+  review-autofix-pr:
+    needs: create-autofix-pr-or-reply
+    if: needs.create-autofix-pr-or-reply.outputs.created_pr == 'true'
+    runs-on: ubuntu-latest
+    # Second independent read-only Codex review over the generated fix PR
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout trusted main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Download autofix PR context artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: autofix-pr-context-${{ needs.create-autofix-pr-or-reply.outputs.pr_number }}-${{ needs.create-autofix-pr-or-reply.outputs.head_sha }}
+          path: codex-pr-input
+
+      - name: Run independent read-only Codex Review on autofix PR
+        uses: openai/codex-action@v1
+        with:
+          openai-api-key: ${{ secrets.CODEX_API_KEY }}
+          responses-api-endpoint: ${{ secrets.CODEX_RESPONSES_ENDPOINT }}
+          model: ${{ vars.CODEX_MODEL || 'gpt-6.2-sol' }}
+          permission-profile: ":read-only"
+          safety-strategy: "drop-sudo"
+          allow-users: "*"
+          allow-bots: "true"
+          prompt-file: ".github/codex/review-prompt.md"
+          output-schema-file: ".github/codex/review-schema.json"
+          output-file: "/tmp/codex-review-result.json"
+
+      - name: Upload independent Codex review artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: autofix-codex-review-${{ needs.create-autofix-pr-or-reply.outputs.pr_number }}-${{ needs.create-autofix-pr-or-reply.outputs.head_sha }}
+          path: /tmp/codex-review-result.json
+          if-no-files-found: warn
+          retention-days: 1
+
+  merge-autofix-pr:
+    needs: [create-autofix-pr-or-reply, review-autofix-pr]
+    if: >-
+      always() &&
+      needs.create-autofix-pr-or-reply.outputs.created_pr == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    outputs:
+      merged: ${{ steps.finalize.outputs.merged }}
+      pr_number: ${{ steps.finalize.outputs.pr_number }}
+    steps:
+      - name: Checkout trusted main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download autofix PR context artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: autofix-pr-context-${{ needs.create-autofix-pr-or-reply.outputs.pr_number }}-${{ needs.create-autofix-pr-or-reply.outputs.head_sha }}
+          path: codex-pr-input
+
+      - name: Download independent Codex review artifact
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: autofix-codex-review-${{ needs.create-autofix-pr-or-reply.outputs.pr_number }}-${{ needs.create-autofix-pr-or-reply.outputs.head_sha }}
+          path: /tmp/codex-out
+
+      - name: Post review report and auto-merge autofix PR if approved
+        id: finalize
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          CI_CONCLUSION: success
+          CODEX_MODEL: ${{ vars.CODEX_MODEL || 'gpt-6.2-sol' }}
+          AUTO_MERGE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.auto_merge) || 'true' }}
+          PR_CONTEXT_DIR: codex-pr-input
+          CODEX_OUTPUT_PATH: /tmp/codex-out/codex-review-result.json
+        run: node .github/scripts/pr-review-gate.mjs finalize
+
+  release-after-autofix:
+    needs: merge-autofix-pr
+    if: needs.merge-autofix-pr.outputs.merged == 'true'
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    uses: ./.github/workflows/release-core.yml
