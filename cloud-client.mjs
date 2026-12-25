@@ -312,7 +312,15 @@ export function sessionStoreScopeFingerprint(orgId, token = "", url = ACP_URL, c
   ).slice(0, 16);
 }
 
-function defaultSessionStorePath(orgId, token = "", url = ACP_URL, cwd = "/") {
+// Scope used up to v0.8.9, before cwd was included; only read to migrate old caches.
+function legacySessionStoreScopeFingerprint(orgId, token, url) {
+  const tokenHash = sha256(String(token || ""));
+  return sha256(
+    `${String(orgId || "default")}\u0000${tokenHash}\u0000${String(url || ACP_URL)}`,
+  ).slice(0, 16);
+}
+
+function defaultSessionStorePath(scopeKey) {
   if (process.env.MAGPIE_DEVIN_CLOUD_SESSION_FILE) {
     return process.env.MAGPIE_DEVIN_CLOUD_SESSION_FILE;
   }
@@ -320,7 +328,6 @@ function defaultSessionStorePath(orgId, token = "", url = ACP_URL, cwd = "/") {
     process.env.MAGPIE_CACHE_DIR ||
     process.env.XDG_CACHE_HOME ||
     path.join(os.homedir(), ".cache");
-  const scopeKey = sessionStoreScopeFingerprint(orgId, token, url, cwd);
   return path.join(cacheRoot, "magpie", `devin-cloud-sessions-${scopeKey}.json`);
 }
 
@@ -620,6 +627,7 @@ export class DevinCloudClient {
     this.nativeMcpCapabilities = Object.freeze({ acp: false, http: false, stdio: false });
     this.nativeMcpServerId = nativeMcpServerId(orgId);
     this._scopeFingerprint = sessionStoreScopeFingerprint(orgId, token, url, this.cwd);
+    this._legacyScopeFingerprint = legacySessionStoreScopeFingerprint(orgId, token, url);
     this.ownedSessionIds = new Set();
     this.sessionStorePath =
       sessionStorePath === null || sessionStorePath === false
@@ -627,8 +635,12 @@ export class DevinCloudClient {
         : typeof sessionStorePath === "string"
           ? sessionStorePath
           : persistSessionsEnabled()
-            ? defaultSessionStorePath(orgId, token, url, this.cwd)
+            ? defaultSessionStorePath(this._scopeFingerprint)
             : null;
+    this._legacySessionStorePath =
+      this.sessionStorePath && typeof sessionStorePath !== "string"
+        ? defaultSessionStorePath(this._legacyScopeFingerprint)
+        : null;
     this._loadPersistedSessions();
   }
 
@@ -637,13 +649,30 @@ export class DevinCloudClient {
     let data;
     try {
       data = JSON.parse(fs.readFileSync(this.sessionStorePath, "utf8"));
-    } catch {
-      return;
+    } catch (error) {
+      if (error?.code !== "ENOENT" || !this._legacySessionStorePath) return;
+      try {
+        data = JSON.parse(fs.readFileSync(this._legacySessionStorePath, "utf8"));
+      } catch {
+        return;
+      }
     }
     if (!data || (data.version !== 1 && data.version !== 2) || !Array.isArray(data.sessions)) return;
-    // Enforce strict account + endpoint isolation even when a fixed
-    // MAGPIE_DEVIN_CLOUD_SESSION_FILE path is shared across accounts.
-    if (data.scopeFingerprint !== this._scopeFingerprint) return;
+    // Enforce strict account + endpoint + cwd isolation even when a fixed
+    // MAGPIE_DEVIN_CLOUD_SESSION_FILE path is shared.
+    const isLegacy = data.scopeFingerprint === this._legacyScopeFingerprint;
+    if (!isLegacy && data.scopeFingerprint !== this._scopeFingerprint) return;
+    if (isLegacy) {
+      // Legacy caches mix workspaces: keep only records known to belong to this cwd.
+      const sameCwd = (item) =>
+        typeof item?.cwd === "string" && item.cwd !== "" && resolveSessionCwd(item.cwd) === this.cwd;
+      data = {
+        ...data,
+        sessions: data.sessions.filter(sameCwd),
+        recycledSlots: Array.isArray(data.recycledSlots) ? data.recycledSlots.filter(sameCwd) : [],
+        ownedSessionIds: [],
+      };
+    }
     const now = Date.now();
     const ttl = sessionTtlMs();
     const limit = maxPooledSessions();
@@ -741,6 +770,7 @@ export class DevinCloudClient {
       }
     }
     if (this.sessions.size > 0 || this.recycledSlots.length > 0) {
+      if (isLegacy) this._savePersistedSessions();
       this._ensurePruneTimer();
     }
   }
