@@ -2339,6 +2339,16 @@ const replayedAnswer = (messageId, text) => ({
   content: [{ type: "text", text }],
 });
 
+test("replay keeps assistant content when a metadata update omits content", async () => {
+  const result = await promptThroughReplay([
+    replayedUser("user_current"),
+    replayedAnswer("msg_current", "Hello world"),
+    { sessionUpdate: "agent_message", messageId: "msg_current", metadata: { status: "done" } },
+  ]);
+  assert.equal(result.error, undefined);
+  assert.equal(result.text, "Hello world");
+});
+
 test("replay uses the prompt messageId to skip an older answer with the same prefix", async () => {
   const result = await promptThroughReplay([
     replayedUser("user_old"),
