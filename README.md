@@ -131,3 +131,5 @@ OAuth 流程参考并改编自 MIT 许可的 `@magpie-community/opencode-devin-a
 ## 友链
 
 - [LINUX DO](https://linux.do)：本项目认可并感谢 LINUX DO 社区。
+
+<!-- codex-review-smoke-test -->
