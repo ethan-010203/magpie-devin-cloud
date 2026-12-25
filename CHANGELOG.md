@@ -1,3 +1,11 @@
+## [0.8.6](https://github.com/ethan-010203/magpie-devin-cloud/compare/v0.8.5...v0.8.6) (2026-12-25)
+
+
+### Bug Fixes
+
+* buffer early ACP output until the current turn is confirmed ([6e0917d](https://github.com/ethan-010203/magpie-devin-cloud/commit/6e0917d8b2db083057f68ab85364c39f95ca9813))
+* preserve ACP updates received before prompt response ([ffd3ba0](https://github.com/ethan-010203/magpie-devin-cloud/commit/ffd3ba0fea1360134480be1ce3ceadded999757e))
+
 ## [0.8.5](https://github.com/ethan-010203/magpie-devin-cloud/compare/v0.8.4...v0.8.5) (2026-12-25)
 
 
