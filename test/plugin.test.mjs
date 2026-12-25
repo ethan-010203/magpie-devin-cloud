@@ -2732,3 +2732,107 @@ test("early output is not emitted when the prompt is rejected", async () => {
   assert.ok(error);
   assert.equal(emitted, "");
 });
+
+async function promptThroughDrops(resumeSteps, { dropWhileConnecting = 0 } = {}) {
+  const client = new DevinCloudClient({ token: "dummy", orgId: "org-test", sessionStorePath: null, logger: {} });
+  const sessionId = "sess_double_drop";
+  const emitted = [];
+  let resumes = 0;
+  let connects = 0;
+  const openSocket = (onRequest) => {
+    const ws = {
+      readyState: 1,
+      send(raw) {
+        const request = JSON.parse(raw);
+        const deliver = (message) => client._onMessage(ws, { data: JSON.stringify({ jsonrpc: "2.0", ...message }) });
+        const io = {
+          request,
+          reply: (result) => deliver({ id: request.id, result }),
+          update: (update) => deliver({ method: "session/update", params: { sessionId, update } }),
+          drop: () => client._onClose(ws, { code: 1006 }),
+        };
+        queueMicrotask(() => onRequest(io));
+      },
+      close() {},
+    };
+    client.ws = ws;
+    client.initialized = true;
+    return ws;
+  };
+  client.connect = async () => {
+    connects += 1;
+    if (connects === dropWhileConnecting) client._onClose(openSocket(() => {}), { code: 1006 });
+    openSocket((io) => {
+      if (io.request.method === "session/resume") resumeSteps[resumes++]?.(io);
+    });
+  };
+  openSocket((io) => {
+    if (io.request.method !== "session/prompt") return;
+    io.reply({ messageId: "u1" });
+    io.update({ sessionUpdate: "state_update", state: "running" });
+    io.update(textFrame("agent_message_chunk", "m1", "Hello "));
+    io.drop();
+  });
+  try {
+    const outcome = await client
+      ._promptOnSession({ sessionId, promptText: "hi", onText: (chunk) => emitted.push(chunk), timeoutMs: 1000 })
+      .then((result) => ({ result }), (error) => ({ error }));
+    return { ...outcome, emitted: emitted.join(""), resumes, connects };
+  } finally {
+    client.close();
+  }
+}
+
+const stillWorking = { _meta: { "cognition.ai/statusEnum": "working" } };
+const finishTurn = (io) => {
+  io.reply(stillWorking);
+  io.update(textFrame("agent_message_chunk", "m1", "world"));
+  io.update(idleFrame);
+};
+
+test("a drop while session/resume is pending starts the next resume attempt", async () => {
+  const { result, emitted, resumes } = await promptThroughDrops([(io) => io.drop(), finishTurn]);
+  assert.equal(result?.text, "Hello world");
+  assert.equal(emitted, "Hello world");
+  assert.equal(resumes, 2);
+});
+
+test("a drop right after session/resume succeeds starts the next resume attempt", async () => {
+  const { result, emitted, resumes } = await promptThroughDrops([
+    (io) => {
+      io.reply(stillWorking);
+      io.drop();
+    },
+    finishTurn,
+  ]);
+  assert.equal(result?.text, "Hello world");
+  assert.equal(emitted, "Hello world");
+  assert.equal(resumes, 2);
+});
+
+test("repeated drops during recovery stop at the resume attempt limit", async () => {
+  const { error, resumes } = await promptThroughDrops([(io) => io.drop(), (io) => io.drop(), finishTurn]);
+  assert.equal(error?.httpStatus, 503);
+  assert.equal(resumes, 2);
+});
+
+test("a drop that connect() recovers from does not use up a resume attempt", async () => {
+  const { result, resumes } = await promptThroughDrops([(io) => io.drop(), finishTurn], { dropWhileConnecting: 2 });
+  assert.equal(result?.text, "Hello world");
+  assert.equal(resumes, 2);
+});
+
+test("a drop right after a complete replay still returns the full answer", async () => {
+  const { result, emitted, connects } = await promptThroughDrops([
+    (io) => io.reply({}),
+    (io) => {
+      io.update({ sessionUpdate: "user_message", messageId: "u1" });
+      io.update(textFrame("agent_message", "m1", "Hello world"));
+      io.reply({});
+      io.drop();
+    },
+  ]);
+  assert.equal(result?.text, "Hello world");
+  assert.equal(emitted, "Hello world");
+  assert.equal(connects, 1);
+});
