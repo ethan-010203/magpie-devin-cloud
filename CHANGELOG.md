@@ -1,3 +1,10 @@
+## [0.8.8](https://github.com/ethan-010203/magpie-devin-cloud/compare/v0.8.7...v0.8.8) (2026-12-25)
+
+
+### Bug Fixes
+
+* add indexes to native MCP tool calls ([521f865](https://github.com/ethan-010203/magpie-devin-cloud/commit/521f8657a0f553ecd3194b111cd078e908b5e7db))
+
 ## [0.8.7](https://github.com/ethan-010203/magpie-devin-cloud/compare/v0.8.6...v0.8.7) (2026-12-25)
 
 
