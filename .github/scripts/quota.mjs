@@ -34,13 +34,13 @@ export function evaluateTriageQuota(issue, recentIssues) {
   return { allowed: true, reason: "within quota" };
 }
 
-// Every push to a PR triggers a paid review, so public authors get a cap on both.
-export function evaluateReviewQuota(pr, recentPrs, reviewCount) {
+// Every push to a PR triggers a paid review, so cap the reviews on each public PR.
+export function evaluateReviewQuota(pr, reviewCount) {
   if (pr.user?.type === "Bot" || TRUSTED_ASSOCIATIONS.has(pr.author_association)) {
     return { allowed: true, reason: "trusted author" };
   }
   if (reviewCount >= MAX_REVIEWS_PER_PR) {
     return { allowed: false, reason: `PR reached ${MAX_REVIEWS_PER_PR} reviews` };
   }
-  return evaluateTriageQuota(pr, recentPrs);
+  return { allowed: true, reason: "within quota" };
 }

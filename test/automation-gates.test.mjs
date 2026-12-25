@@ -224,20 +224,13 @@ test("policy gate blocks install scripts, protected renames and disguised diff l
   );
 });
 
-test("public PR authors have a review quota while trusted authors and bots do not", async () => {
+test("each public PR has a review cap while trusted authors and bots do not", async () => {
   const { evaluateReviewQuota } = await import("../.github/scripts/quota.mjs");
-  const pr = (number, association = "CONTRIBUTOR", type = "User") => ({
-    number,
-    created_at: "2026-01-01T00:00:00Z",
-    author_association: association,
-    user: { login: "someone", type },
-  });
-  const recent = [1, 2, 3, 4].map((number) => pr(number));
-  assert.equal(evaluateReviewQuota(pr(3), recent, 9).allowed, true);
-  assert.equal(evaluateReviewQuota(pr(4), recent, 0).allowed, false);
-  assert.equal(evaluateReviewQuota(pr(1), recent, 10).allowed, false);
-  assert.equal(evaluateReviewQuota(pr(4, "OWNER"), recent, 99).allowed, true);
-  assert.equal(evaluateReviewQuota(pr(4, "NONE", "Bot"), recent, 99).allowed, true);
+  const pr = (association, type = "User") => ({ author_association: association, user: { login: "someone", type } });
+  assert.equal(evaluateReviewQuota(pr("CONTRIBUTOR"), 9).allowed, true);
+  assert.equal(evaluateReviewQuota(pr("CONTRIBUTOR"), 10).allowed, false);
+  assert.equal(evaluateReviewQuota(pr("OWNER"), 99).allowed, true);
+  assert.equal(evaluateReviewQuota(pr("NONE", "Bot"), 99).allowed, true);
 });
 
 test("unparseable Codex output is not quoted in the error", async () => {

@@ -9,7 +9,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { evaluatePrPolicy, parseUnifiedDiff } from "./pr-policy-gate.mjs";
-import { QUOTA_PAGE_SIZE, evaluateReviewQuota } from "./quota.mjs";
+import { evaluateReviewQuota } from "./quota.mjs";
 
 const REVIEW_MARKER_PREFIX = "<!-- magpie-codex-review:sha=";
 const CI_MARKER_PREFIX = "<!-- magpie-codex-ci:sha=";
@@ -386,12 +386,8 @@ async function runPrepare() {
 
   // A manual run names the PR explicitly and skips the quota.
   if (!Number(process.env.PR_NUMBER || 0)) {
-    const recentPrs = await githubApi(
-      `/repos/${repo}/pulls?state=all&sort=created&direction=desc&per_page=${QUOTA_PAGE_SIZE}`,
-      { token },
-    );
     const reviewCount = comments.filter((body) => body.includes(REVIEW_MARKER_PREFIX)).length;
-    const quota = evaluateReviewQuota(pr, recentPrs, reviewCount);
+    const quota = evaluateReviewQuota(pr, reviewCount);
     if (!quota.allowed) {
       console.log(`PR #${pr.number} skipped: ${quota.reason}.`);
       if (!comments.some((body) => body.includes(QUOTA_MARKER))) {
