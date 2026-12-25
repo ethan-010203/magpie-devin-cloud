@@ -220,11 +220,37 @@ export function evaluateCiRuns(runs, headSha) {
   const matching = (Array.isArray(runs) ? runs : [])
     .filter((run) => headSha && run?.head_sha === headSha && CI_EVENTS.has(run.event))
     .sort((a, b) => Number(b.id) - Number(a.id));
-  // An action_required run never executed, so it must not hide a real result.
-  const latest = matching.find((run) => run.conclusion !== "action_required") || matching[0];
-  if (!latest) return "missing";
-  if (latest.status !== "completed") return "pending";
-  return String(latest.conclusion || "unknown");
+  if (matching.length === 0) return "missing";
+  // Judge the latest run of each event, so one passing run cannot hide another's
+  // failure. An action_required run never executed and only counts on its own.
+  const latest = [...CI_EVENTS].map((event) => matching.find((run) => run.event === event)).filter(Boolean);
+  const executed = latest.filter((run) => run.conclusion !== "action_required");
+  if (executed.length === 0) return "action_required";
+  const failed = executed.find((run) => run.status === "completed" && run.conclusion !== "success");
+  if (failed) return String(failed.conclusion || "unknown");
+  return executed.some((run) => run.status !== "completed") ? "pending" : "success";
+}
+
+export function linkedIssueNumbers(body) {
+  const matches = String(body || "").matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+#(\d+)\b/gi);
+  return [...new Set([...matches].map((match) => Number(match[1])))];
+}
+
+// GitHub left linked issues open after merges made with GITHUB_TOKEN.
+async function closeLinkedIssues(repo, body, token) {
+  for (const number of linkedIssueNumbers(body)) {
+    try {
+      const issue = await githubApi(`/repos/${repo}/issues/${number}`, { token });
+      if (issue.pull_request || issue.state !== "open") continue;
+      await githubApi(`/repos/${repo}/issues/${number}`, {
+        method: "PATCH",
+        body: { state: "closed", state_reason: "completed" },
+        token,
+      });
+    } catch (err) {
+      console.warn(`[codex-gate] Closing issue #${number} failed (non-fatal):`, err?.message || err);
+    }
+  }
 }
 
 async function fetchCiConclusion(repo, headSha, token) {
@@ -457,6 +483,8 @@ async function runFinalize() {
       mergeError = err instanceof Error ? err.message : String(err);
     }
   }
+
+  if (merged) await closeLinkedIssues(repo, meta.body, token);
 
   const commentBody = formatReviewComment({
     headSha,
