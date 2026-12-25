@@ -1861,6 +1861,7 @@ test("v0.8.1 (#1): mid-stream WebSocket disconnect recovers via session/resume w
   try {
     const emittedChunks = [];
     let resumeCalled = 0;
+    let resumeParams = null;
 
     // Socket 1 emits initial chunks then abruptly drops mid-stream
     const ws1 = {
@@ -1925,6 +1926,7 @@ test("v0.8.1 (#1): mid-stream WebSocket disconnect recovers via session/resume w
         const msg = JSON.parse(raw);
         if (msg.method === "session/resume") {
           resumeCalled += 1;
+          resumeParams = msg.params;
           queueMicrotask(() => {
             client._onMessage(ws2, {
               data: JSON.stringify({
@@ -1991,14 +1993,180 @@ test("v0.8.1 (#1): mid-stream WebSocket disconnect recovers via session/resume w
       sessionId: "sess_mid_1",
       promptText: "Write something long",
       onText: (d) => emittedChunks.push(d),
+      nativeMcp: true,
       timeoutMs: 5000,
     });
 
     assert.equal(resumeCalled, 1);
+    assert.equal(resumeParams.cwd, client.cwd);
+    assert.deepEqual(resumeParams.mcpServers, [
+      { type: "acp", name: "magpie-local-tools", serverId: client.nativeMcpServerId },
+    ]);
     assert.equal(res.text, "Hello world, recovered seamlessly!");
     // Streamed deltas MUST have zero duplicated prefix!
     assert.equal(emittedChunks.join(""), "Hello world, recovered seamlessly!");
     assert.deepEqual(emittedChunks, ["Hello ", "world, ", "recovered seamlessly!"]);
+  } finally {
+    client.close();
+  }
+});
+
+test("v0.8.2: session/new sends an absolute cwd and explicit organization metadata", async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-acp-cwd-"));
+  const client = new DevinCloudClient({
+    token: "dummy",
+    orgId: "org-cwd",
+    cwd,
+    sessionStorePath: null,
+  });
+  try {
+    const calls = [];
+    client._rpc = async (method, params) => {
+      calls.push({ method, params });
+      return { sessionId: "sess-cwd", configOptions: [] };
+    };
+    await client.createSession();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, "session/new");
+    assert.equal(calls[0].params.cwd, cwd);
+    assert.equal(path.isAbsolute(calls[0].params.cwd), true);
+    assert.equal(calls[0].params._meta["cognition.ai/orgId"], "org-cwd");
+  } finally {
+    client.close({ archive: true });
+  }
+});
+
+test("v0.8.2: mid-stream resume replays a completed offline turn without duplicating the prefix", async () => {
+  const client = new DevinCloudClient({
+    token: "dummy",
+    orgId: "org-replay",
+    sessionStorePath: null,
+  });
+  try {
+    const emittedChunks = [];
+    const resumeParams = [];
+
+    const ws1 = {
+      readyState: 1,
+      send(raw) {
+        const msg = JSON.parse(raw);
+        if (msg.method !== "session/prompt") return;
+        queueMicrotask(() => {
+          client._onMessage(ws1, {
+            data: JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }),
+          });
+          client._onMessage(ws1, {
+            data: JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "sess_replay_1",
+                update: { sessionUpdate: "state_update", state: "running" },
+              },
+            }),
+          });
+          client._onMessage(ws1, {
+            data: JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "sess_replay_1",
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "msg_replay_1",
+                  content: { type: "text", text: "Hello " },
+                },
+              },
+            }),
+          });
+          client._onClose(ws1, { code: 1011, reason: "deployment" });
+        });
+      },
+      close() {},
+    };
+
+    const ws2 = {
+      readyState: 1,
+      send(raw) {
+        const msg = JSON.parse(raw);
+        if (msg.method !== "session/resume") return;
+        resumeParams.push(msg.params);
+        queueMicrotask(() => {
+          if (resumeParams.length === 1) {
+            client._onMessage(ws2, {
+              data: JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { _meta: { "cognition.ai/statusEnum": "idle" } },
+              }),
+            });
+            return;
+          }
+          client._onMessage(ws2, {
+            data: JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "sess_replay_1",
+                update: {
+                  sessionUpdate: "agent_message",
+                  messageId: "msg_replay_1",
+                  content: [{ type: "text", text: "Hello world, recovered from replay!" }],
+                },
+              },
+            }),
+          });
+          client._onMessage(ws2, {
+            data: JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "sess_replay_1",
+                update: { sessionUpdate: "replay_complete" },
+              },
+            }),
+          });
+          client._onMessage(ws2, {
+            data: JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "sess_replay_1",
+                update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" },
+              },
+            }),
+          });
+          client._onMessage(ws2, {
+            data: JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { _meta: { "cognition.ai/statusEnum": "idle" } },
+            }),
+          });
+        });
+      },
+      close() {},
+    };
+
+    client.ws = ws1;
+    client.initialized = true;
+    client.connect = async () => {
+      client.ws = ws2;
+      client.initialized = true;
+    };
+
+    const result = await client._promptOnSession({
+      sessionId: "sess_replay_1",
+      promptText: "Recover this turn",
+      onText: (delta) => emittedChunks.push(delta),
+      timeoutMs: 5000,
+    });
+
+    assert.equal(resumeParams.length, 2);
+    assert.equal(resumeParams[0].replayFrom, undefined);
+    assert.deepEqual(resumeParams[1].replayFrom, { type: "start" });
+    assert.equal(result.text, "Hello world, recovered from replay!");
+    assert.deepEqual(emittedChunks, ["Hello ", "world, recovered from replay!"]);
   } finally {
     client.close();
   }

@@ -1,6 +1,6 @@
 {
   "name": "magpie-devin-cloud",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "Magpie provider for Devin Cloud over ACP with isolated session reuse, idle auto-sleep/wake, long-session protocol refresh, account-scoped persistence, request-aware thinking, /messages/count_tokens, native images, and zero-truncation chunked delivery",
   "type": "module",
   "main": "./index.mjs",

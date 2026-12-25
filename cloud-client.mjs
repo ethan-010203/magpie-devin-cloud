@@ -534,6 +534,11 @@ function defaultTurnTimeoutMs() {
   return Number.isFinite(v) && v >= 0 ? v : DEFAULT_TURN_TIMEOUT_MS;
 }
 
+function resolveSessionCwd(value = "") {
+  const raw = String(value || process.env.MAGPIE_DEVIN_CLOUD_CWD || process.cwd()).trim();
+  return path.resolve(raw || process.cwd());
+}
+
 function isTransientSocketError(error) {
   if (error?._transport) return true;
   const msg = String(error?.message || "").toLowerCase();
@@ -564,13 +569,21 @@ function isOpen(ws) {
 }
 
 export class DevinCloudClient {
-  constructor({ token, orgId, url = ACP_URL, logger = console, sessionStorePath = undefined } = {}) {
+  constructor({
+    token,
+    orgId,
+    url = ACP_URL,
+    logger = console,
+    sessionStorePath = undefined,
+    cwd = undefined,
+  } = {}) {
     if (!token || !orgId) {
       throw new Error("Devin Cloud needs both a Devin session token and an org id");
     }
     this.token = token;
     this.orgId = orgId;
     this.url = url;
+    this.cwd = resolveSessionCwd(cwd);
     this.logger = logger;
     this.ws = null;
     this.initialized = false;
@@ -665,6 +678,7 @@ export class DevinCloudClient {
       this.sessions.set(String(item.poolKey), {
         sessionId: String(item.sessionId),
         poolKey: String(item.poolKey),
+        cwd: resolveSessionCwd(item.cwd || this.cwd),
         modelValue: String(item.modelValue || ""),
         systemBytes: typeof item.systemBytes === "number" ? item.systemBytes : 0,
         systemHash: typeof item.systemHash === "string" ? item.systemHash : "",
@@ -707,6 +721,7 @@ export class DevinCloudClient {
         seenActive.add(sid);
         this.recycledSlots.push({
           sessionId: sid,
+          cwd: resolveSessionCwd(slot.cwd || this.cwd),
           modelValue: String(slot.modelValue || ""),
           slotTurns: turns,
           slept: Boolean(slot.slept),
@@ -729,6 +744,7 @@ export class DevinCloudClient {
       records.push({
         poolKey,
         sessionId: entry.sessionId,
+        cwd: resolveSessionCwd(entry.cwd || this.cwd),
         modelValue: entry.modelValue || "",
         systemBytes: typeof entry.systemBytes === "number" ? entry.systemBytes : 0,
         systemHash: typeof entry.systemHash === "string" ? entry.systemHash : "",
@@ -751,6 +767,7 @@ export class DevinCloudClient {
       .filter((s) => s?.sessionId)
       .map((s) => ({
         sessionId: s.sessionId,
+        cwd: resolveSessionCwd(s.cwd || this.cwd),
         modelValue: s.modelValue || "",
         slotTurns: Number(s.slotTurns) || 0,
         slept: Boolean(s.slept),
@@ -1504,10 +1521,14 @@ export class DevinCloudClient {
     return freed;
   }
 
-  async createSession(timeoutMs = 60000, { mcpServers = [] } = {}) {
+  async createSession(timeoutMs = 60000, { mcpServers = [], cwd = this.cwd } = {}) {
     const created = await this._rpc(
       "session/new",
-      { cwd: "", mcpServers: Array.isArray(mcpServers) ? mcpServers : [] },
+      {
+        cwd: resolveSessionCwd(cwd),
+        mcpServers: Array.isArray(mcpServers) ? mcpServers : [],
+        _meta: { "cognition.ai/orgId": this.orgId },
+      },
       timeoutMs,
     );
     if (!created?.sessionId) {
@@ -1798,6 +1819,7 @@ export class DevinCloudClient {
     onNativeToolCall = null,
     onPermissionCancelled = null,
     nativeMcp = false,
+    cwd = this.cwd,
     signal,
     timeoutMs,
     priorMessageIds = null,
@@ -1832,9 +1854,12 @@ export class DevinCloudClient {
       let resumeAttempts = 0;
       let resuming = false;
       let sawPostResumeActivity = false;
+      let replaying = false;
       const MAX_MIDSTREAM_RESUME_ATTEMPTS = 2;
       const messages = new Map();
       const thoughts = new Map();
+      const replayMessages = new Map();
+      const replayThoughts = new Map();
       const turnMessageIds = new Set();
       const nativeCalls = [];
 
@@ -1943,9 +1968,80 @@ export class DevinCloudClient {
         }
       };
 
+      const collectReplayUpdate = (store, update, isChunk, piece) => {
+        const rawId = update.messageId || update._meta?.["cognition.ai/eventId"] || "";
+        const key = rawId || (store === replayMessages ? "assistant" : "thought");
+        let state = store.get(key);
+        if (!state) {
+          state = { text: "" };
+          store.set(key, state);
+        }
+        // ACP replay sends a whole-message reset before replayed chunks. A
+        // non-chunk update replaces the content, while chunks append to it.
+        state.text = isChunk ? state.text + piece : piece;
+        state.rawId = rawId;
+      };
+
+      const flushReplay = () => {
+        let matched = false;
+        for (const [messageId, replay] of replayMessages) {
+          const piece = replay.text;
+          if (!piece) continue;
+          const state = messages.get(messageId);
+          let delta = "";
+          if (state?.emitted && piece.startsWith(state.emitted)) {
+            delta = piece.slice(state.emitted.length);
+          } else if (!state?.emitted && allText && piece.startsWith(allText)) {
+            delta = piece.slice(allText.length);
+          } else {
+            continue;
+          }
+          const nextState = state || { emitted: "" };
+          nextState.emitted = piece;
+          messages.set(messageId, nextState);
+          if (replay.rawId) turnMessageIds.add(replay.rawId);
+          gotMessage = true;
+          started = true;
+          matched = true;
+          if (delta) emitDelta(messageId, delta);
+        }
+        for (const [thoughtId, replay] of replayThoughts) {
+          const piece = replay.text;
+          if (!piece) continue;
+          const state = thoughts.get(thoughtId);
+          let delta = "";
+          if (state?.emitted && piece.startsWith(state.emitted)) {
+            delta = piece.slice(state.emitted.length);
+          } else if (!state?.emitted && allThought && piece.startsWith(allThought)) {
+            delta = piece.slice(allThought.length);
+          } else {
+            continue;
+          }
+          const nextState = state || { emitted: "" };
+          nextState.emitted = piece;
+          thoughts.set(thoughtId, nextState);
+          if (replay.rawId) turnMessageIds.add(replay.rawId);
+          started = true;
+          matched = true;
+          if (delta) emitThoughtDelta(delta);
+        }
+        replayMessages.clear();
+        replayThoughts.clear();
+        if (matched) {
+          sawPostResumeActivity = true;
+          clearPostResumeSettleTimer();
+        }
+        return matched;
+      };
+
       const handleAgentUpdate = (update, isChunk) => {
         const rawId = update.messageId || update._meta?.["cognition.ai/eventId"] || "";
         if (rawId && priorMessageIds && priorMessageIds.has(rawId)) return;
+        const piece = textFromContent(update.content);
+        if (replaying) {
+          collectReplayUpdate(replayMessages, update, isChunk, piece);
+          return;
+        }
         gotMessage = true;
         started = true;
         const messageId = rawId || "assistant";
@@ -1955,7 +2051,6 @@ export class DevinCloudClient {
           state = { emitted: "" };
           messages.set(messageId, state);
         }
-        const piece = textFromContent(update.content);
         if (!piece) return;
         if (isChunk) {
           state.emitted += piece;
@@ -1977,6 +2072,11 @@ export class DevinCloudClient {
       const handleThoughtUpdate = (update, isChunk) => {
         const rawId = update.messageId || update._meta?.["cognition.ai/eventId"] || "";
         if (rawId && priorMessageIds && priorMessageIds.has(rawId)) return;
+        const piece = textFromContent(update.content ?? update.thought);
+        if (replaying) {
+          collectReplayUpdate(replayThoughts, update, isChunk, piece);
+          return;
+        }
         started = true;
         const thoughtId = rawId || "thought";
         if (rawId) turnMessageIds.add(rawId);
@@ -1985,7 +2085,6 @@ export class DevinCloudClient {
           state = { emitted: "" };
           thoughts.set(thoughtId, state);
         }
-        const piece = textFromContent(update.content ?? update.thought);
         if (!piece) return;
         if (isChunk) {
           state.emitted += piece;
@@ -2069,7 +2168,7 @@ export class DevinCloudClient {
         const hasEmittedContent = Boolean(gotMessage || allText || allThought);
         if (
           settled ||
-          nativeMcp ||
+          (nativeMcp && nativeCalls.length > 0) ||
           !hasEmittedContent ||
           resumeAttempts >= MAX_MIDSTREAM_RESUME_ATTEMPTS ||
           signal?.aborted ||
@@ -2080,6 +2179,9 @@ export class DevinCloudClient {
         resumeAttempts += 1;
         resuming = true;
         sawPostResumeActivity = false;
+        replaying = false;
+        replayMessages.clear();
+        replayThoughts.clear();
         promptRpcHandle = null;
         clearPostResumeSettleTimer();
         armActivityTimer();
@@ -2088,7 +2190,19 @@ export class DevinCloudClient {
           try {
             await this.connect();
             if (settled || signal?.aborted || this.closedByUser) return;
-            const resumeRes = await this._rpc("session/resume", { sessionId }, 15000);
+            const resumeSession = (replayFrom = null) => this._rpc(
+              "session/resume",
+              {
+                sessionId,
+                cwd: resolveSessionCwd(cwd),
+                mcpServers: nativeMcp
+                  ? [{ type: "acp", name: "magpie-local-tools", serverId: this.nativeMcpServerId }]
+                  : [],
+                ...(replayFrom ? { replayFrom } : {}),
+              },
+              15000,
+            );
+            const resumeRes = await resumeSession();
             if (settled || signal?.aborted || this.closedByUser) return;
             resuming = false;
             promptAccepted = true;
@@ -2096,17 +2210,31 @@ export class DevinCloudClient {
             const statusEnum = String(resumeRes?._meta?.["cognition.ai/statusEnum"] || "").toLowerCase();
             const stillWorking = statusEnum === "working" || statusEnum === "running";
             if (!stillWorking && !sawPostResumeActivity) {
-              // The turn already finished on Devin's servers while offline and
-              // `session/resume` does not replay already-completed messages.
-              // Wait briefly in case a trailing `agent_message` is in flight,
-              // then fail fast instead of hanging until the inactivity timeout.
-              postResumeSettleTimer = setTimeout(() => {
-                if (!settled && !sawPostResumeActivity) {
-                  fail(disconnectError);
-                }
-              }, 1500);
+              // A resume without replay only synchronizes current state. If
+              // Devin completed the turn while the socket was down, request a
+              // full replay and extract only the active response. Historical
+              // messages are buffered so they never duplicate streamed text.
+              replaying = true;
+              replayMessages.clear();
+              replayThoughts.clear();
+              const replayRes = await resumeSession({ type: "start" });
+              const replayMatched = replaying ? flushReplay() : sawPostResumeActivity;
+              replaying = false;
+              if (settled || signal?.aborted || this.closedByUser) return;
+              const replayStatus = String(replayRes?._meta?.["cognition.ai/statusEnum"] || "").toLowerCase();
+              const replayStillWorking = replayStatus === "working" || replayStatus === "running";
+              if (replayMatched && !replayStillWorking && (gotMessage || allText || allThought)) {
+                finish(replayRes?.stopReason || "end_turn");
+                return;
+              }
+              if (!replayMatched && !replayStillWorking) {
+                fail(disconnectError);
+              }
             }
           } catch (reconnectErr) {
+            replaying = false;
+            replayMessages.clear();
+            replayThoughts.clear();
             resuming = false;
             fail(reconnectErr || disconnectError);
           }
@@ -2130,7 +2258,7 @@ export class DevinCloudClient {
           if (eventType === "status_update" && statusEnum === "working") {
             started = true;
             sawWorking = true;
-            if (resumeAttempts > 0) {
+            if (resumeAttempts > 0 && !replaying) {
               sawPostResumeActivity = true;
               clearPostResumeSettleTimer();
             }
@@ -2140,6 +2268,14 @@ export class DevinCloudClient {
             started = true;
             return;
           }
+          if (kind === "replay_complete") {
+            if (replaying) {
+              flushReplay();
+              replaying = false;
+            }
+            return;
+          }
+          if (replaying && kind === "state_update") return;
           // Ignore any trailing events from the previous turn (e.g., finalized
           // `agent_message` or `state_update: idle` arriving right after the
           // prior turn resolved) until this turn's prompt has been accepted or
@@ -2158,7 +2294,7 @@ export class DevinCloudClient {
               if (resumeAttempts > 0 && !sawPostResumeActivity && !update.stopReason) {
                 return;
               }
-              if (gotMessage && (resumeAttempts === 0 || sawPostResumeActivity || Boolean(update.stopReason))) {
+              if ((gotMessage || allText || allThought) && (resumeAttempts === 0 || sawPostResumeActivity || Boolean(update.stopReason))) {
                 finish(update.stopReason);
               } else if (started && Boolean(update.stopReason)) {
                 // When Devin rejects `session/prompt` (e.g. -32001 concurrent
@@ -2182,7 +2318,7 @@ export class DevinCloudClient {
             return;
           }
           if (kind === "agent_message_chunk" || kind === "agent_message" || kind === "agent_thought_chunk" || kind === "agent_thought") {
-            if (resumeAttempts > 0) {
+            if (resumeAttempts > 0 && !replaying) {
               sawPostResumeActivity = true;
               clearPostResumeSettleTimer();
             }
@@ -2264,6 +2400,7 @@ export class DevinCloudClient {
     onNativeToolCall = null,
     onPermissionCancelled = null,
     nativeMcp = false,
+    cwd = this.cwd,
     signal,
     timeoutMs,
     priorMessageIds = null,
@@ -2301,6 +2438,7 @@ export class DevinCloudClient {
           onPermissionCancelled?.(label);
         },
         nativeMcp: false,
+        cwd,
         signal,
         timeoutMs: timeoutMs > 0 ? Math.min(timeoutMs, 120_000) : 120_000,
         priorMessageIds: seenIds.size > 0 ? seenIds : null,
@@ -2349,6 +2487,7 @@ export class DevinCloudClient {
         onPermissionCancelled?.(label);
       },
       nativeMcp,
+      cwd,
       signal,
       timeoutMs,
       priorMessageIds: seenIds.size > 0 ? seenIds : null,
@@ -2400,6 +2539,7 @@ export class DevinCloudClient {
         isFreshSession: true,
         onText,
         onThought,
+        cwd: this.cwd,
         signal,
         timeoutMs,
       });
@@ -2701,6 +2841,7 @@ export class DevinCloudClient {
           let initialSeenIds = new Set();
           let initialSlept = false;
           let initialSleepingAt = 0;
+          let initialCwd = this.cwd;
 
           if (standby) {
             try {
@@ -2714,6 +2855,7 @@ export class DevinCloudClient {
                 if (trace) trace.layer3_acp.timingsMs.setModelMs = Date.now() - tModel;
               }
               sessionId = standby.sessionId;
+              initialCwd = resolveSessionCwd(standby.cwd || this.cwd);
               initialSlotTurns = standby.slotTurns || 0;
               initialSeenIds = standby.seenMessageIds instanceof Set ? standby.seenMessageIds : new Set();
               initialSlept = false;
@@ -2739,7 +2881,7 @@ export class DevinCloudClient {
 
           if (!sessionId) {
             const tCreate = Date.now();
-            const created = await this.createSession(60000, { mcpServers });
+            const created = await this.createSession(60000, { mcpServers, cwd: this.cwd });
             if (trace) trace.layer3_acp.timingsMs.createSessionMs = Date.now() - tCreate;
             sessionId = created.sessionId;
             if (nativeMcp) this.nativeSessionTools.set(sessionId, canonical.tools);
@@ -2756,6 +2898,7 @@ export class DevinCloudClient {
           entry = {
             sessionId,
             poolKey,
+            cwd: initialCwd,
             modelValue: spec.value,
             systemBytes: currentSystemBytes,
             systemHash: currentSystemHash,
@@ -2908,6 +3051,7 @@ export class DevinCloudClient {
                 turnPermissionCancels += 1;
               },
               nativeMcp,
+              cwd: entry.cwd || this.cwd,
               signal,
               timeoutMs,
               priorMessageIds: entry.seenMessageIds,
@@ -2982,6 +3126,7 @@ export class DevinCloudClient {
               onThought: null,
               onNativeToolCall: null,
               nativeMcp: false,
+              cwd: entry.cwd || this.cwd,
               signal,
               timeoutMs: timeoutMs > 0 ? Math.min(timeoutMs, 90_000) : 90_000,
               priorMessageIds: entry.seenMessageIds,
