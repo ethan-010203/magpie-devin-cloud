@@ -1989,7 +1989,7 @@ export class DevinCloudClient {
         }
       };
 
-      const collectReplayUpdate = (store, update, isChunk, piece) => {
+      const collectReplayUpdate = (store, update, isChunk, piece, hasContent) => {
         const rawId = update.messageId || update._meta?.["cognition.ai/eventId"] || "";
         const key = rawId || (store === replayMessages ? "assistant" : "thought");
         let state = store.get(key);
@@ -1999,7 +1999,8 @@ export class DevinCloudClient {
         }
         // ACP replay sends a whole-message reset before replayed chunks. A
         // non-chunk update replaces the content, while chunks append to it.
-        state.text = isChunk ? state.text + piece : piece;
+        if (isChunk) state.text += piece;
+        else if (hasContent) state.text = piece;
         state.rawId = rawId;
       };
 
@@ -2080,9 +2081,10 @@ export class DevinCloudClient {
       const handleAgentUpdate = (update, isChunk) => {
         const rawId = update.messageId || update._meta?.["cognition.ai/eventId"] || "";
         if (rawId && priorMessageIds && priorMessageIds.has(rawId)) return;
+        const hasContent = Object.hasOwn(update, "content");
         const piece = textFromContent(update.content);
         if (replaying) {
-          collectReplayUpdate(replayMessages, update, isChunk, piece);
+          collectReplayUpdate(replayMessages, update, isChunk, piece, hasContent);
           return;
         }
         gotMessage = true;
@@ -2115,9 +2117,10 @@ export class DevinCloudClient {
       const handleThoughtUpdate = (update, isChunk) => {
         const rawId = update.messageId || update._meta?.["cognition.ai/eventId"] || "";
         if (rawId && priorMessageIds && priorMessageIds.has(rawId)) return;
+        const hasContent = Object.hasOwn(update, "content") || Object.hasOwn(update, "thought");
         const piece = textFromContent(update.content ?? update.thought);
         if (replaying) {
-          collectReplayUpdate(replayThoughts, update, isChunk, piece);
+          collectReplayUpdate(replayThoughts, update, isChunk, piece, hasContent);
           return;
         }
         started = true;
