@@ -811,6 +811,7 @@ test("v0.7.0 fixed-slot recycling (opt-in) reuses evicted slots across models an
       token: "dummy",
       orgId: "org-recycle",
       sessionStorePath: storePath,
+      cwd: "/workspace/recycle-one",
     });
     let createCalls = 0;
     const switched = [];
@@ -857,6 +858,7 @@ test("v0.7.0 fixed-slot recycling (opt-in) reuses evicted slots across models an
     assert.equal(client.sessions.size, 0);
     assert.equal(client.recycledSlots.length, 1);
     assert.equal(client.recycledSlots[0].sessionId, "slot_1");
+    assert.equal(client.recycledSlots[0].cwd, "/workspace/recycle-one");
     assert.equal(client.recycledSlots[0].slept, true);
 
     // Persist across restart & verify standby slot is restored on new client!
@@ -870,6 +872,7 @@ test("v0.7.0 fixed-slot recycling (opt-in) reuses evicted slots across models an
     });
     assert.equal(client2.recycledSlots.length, 1);
     assert.equal(client2.recycledSlots[0].sessionId, "slot_1");
+    assert.equal(client2.recycledSlots[0].cwd, "/workspace/recycle-one");
 
     client2.connect = async () => {};
     client2.createSession = async () => {
@@ -901,6 +904,7 @@ test("v0.7.0 fixed-slot recycling (opt-in) reuses evicted slots across models an
     assert.equal(r2.sessionId, "slot_1");
     assert.equal(r2.recycledSlot, true);
     assert.equal(r2.wokeFromSleep, true);
+    assert.equal([...client2.sessions.values()].find((entry) => entry.sessionId === "slot_1").cwd, "/workspace/recycle-one");
     assert.equal(freshFlags[1], false); // Recycled slot uses 29.2K follow-up cap!
     assert.deepEqual(switched, [{ sid: "slot_1", value: "devin-gpt-6-3-astra" }]);
     client2.close({ archive: true });
