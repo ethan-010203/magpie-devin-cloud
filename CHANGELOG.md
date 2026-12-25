@@ -1,3 +1,11 @@
+## [0.8.7](https://github.com/ethan-010203/magpie-devin-cloud/compare/v0.8.6...v0.8.7) (2026-12-25)
+
+
+### Bug Fixes
+
+* keep recovering when the socket drops again during session/resume ([f339537](https://github.com/ethan-010203/magpie-devin-cloud/commit/f339537aebca2908f76ee7a7a952fe895709c58f))
+* 保留恢复阶段再次断流的 turn ([ca5ac6c](https://github.com/ethan-010203/magpie-devin-cloud/commit/ca5ac6c10c4c862535358f766efce3fa6c8be5af))
+
 ## [0.8.6](https://github.com/ethan-010203/magpie-devin-cloud/compare/v0.8.5...v0.8.6) (2026-12-25)
 
 
