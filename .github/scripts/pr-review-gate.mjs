@@ -306,6 +306,24 @@ export function evaluateMergeSnapshot({ meta, pr, files, diff }) {
   };
 }
 
+// semantic-release reads this title, so a PR without a conventional title still
+// has to produce a releasable commit.
+export function buildMergeCommitTitle({ title, number, files }) {
+  const cleaned = String(title || "")
+    .replace(/\[(?:skip [\w-]+|[\w-]+ skip|no ci)\]/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const suffix = ` (#${number})`;
+  const withSuffix = (text) => `${text.slice(0, 120 - suffix.length).trim()}${suffix}`;
+  if (/^(?:fix|feat|docs|refactor|perf|test|build|ci|chore|style|revert)(?:\([^)]+\))?!?: \S/.test(cleaned)) {
+    return withSuffix(cleaned);
+  }
+  const names = (files || []).map((file) => String(file?.filename || ""));
+  const all = (re) => names.length > 0 && names.every((name) => re.test(name));
+  const type = all(/\.md$/i) ? "docs" : all(/^test\//) ? "test" : "fix";
+  return withSuffix(`${type}: ${cleaned || "merge pull request"}`);
+}
+
 async function loadMergePolicy(repo, meta, token) {
   try {
     const prPath = `/repos/${repo}/pulls/${meta.number}`;
@@ -516,7 +534,10 @@ async function runFinalize() {
         method: "PUT",
         body: {
           sha: headSha,
-          merge_method: "merge",
+          // One squashed commit keeps contributors' own messages out of the release notes.
+          merge_method: "squash",
+          commit_title: buildMergeCommitTitle(meta),
+          commit_message: "",
         },
         token,
       });

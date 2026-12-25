@@ -233,6 +233,21 @@ test("each public PR has a review cap while trusted authors and bots do not", as
   assert.equal(evaluateReviewQuota(pr("NONE", "Bot"), 99).allowed, true);
 });
 
+test("automatic merges always produce a conventional commit title", async () => {
+  const { buildMergeCommitTitle } = await import("../.github/scripts/pr-review-gate.mjs");
+  const title = (text, ...names) =>
+    buildMergeCommitTitle({ title: text, number: 7, files: names.map((filename) => ({ filename })) });
+  assert.equal(title("feat(acp): add x", "index.mjs"), "feat(acp): add x (#7)");
+  assert.equal(title("修复断线", "cloud-client.mjs", "test/plugin.test.mjs"), "fix: 修复断线 (#7)");
+  assert.equal(title("Update docs", "README.md"), "docs: Update docs (#7)");
+  assert.equal(title("More cases", "test/plugin.test.mjs"), "test: More cases (#7)");
+  assert.equal(title("fix: a\n[skip ci] b [skip release]", "index.mjs"), "fix: a b (#7)");
+  assert.equal(title("", "index.mjs"), "fix: merge pull request (#7)");
+  const long = title(`fix: ${"x".repeat(300)}`, "index.mjs");
+  assert.equal(long.length, 120);
+  assert.ok(long.endsWith(" (#7)"));
+});
+
 test("unparseable Codex output is not quoted in the error", async () => {
   const { extractJsonObject } = await import("../.github/scripts/pr-review-gate.mjs");
   assert.throws(() => extractJsonObject("private-output"), (err) => !err.message.includes("private-output"));
