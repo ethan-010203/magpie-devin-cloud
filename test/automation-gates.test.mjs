@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
 import { evaluateTriageQuota } from "../.github/scripts/issue-gate.mjs";
-import { decideAutoMerge, evaluateCiRuns, evaluateMergeSnapshot } from "../.github/scripts/pr-review-gate.mjs";
+import { decideAutoMerge, evaluateCiRuns, evaluateMergeSnapshot, waitForCiConclusion } from "../.github/scripts/pr-review-gate.mjs";
 
 const SHA = "a".repeat(40);
 const WORKFLOWS = new URL("../.github/workflows/", import.meta.url);
@@ -18,6 +18,27 @@ test("CI gate only accepts a completed successful PR run for the exact head SHA"
   assert.equal(evaluateCiRuns([ciRun({ conclusion: "action_required" })], SHA), "action_required");
   assert.equal(evaluateCiRuns([ciRun({ status: "in_progress", conclusion: null })], SHA), "pending");
   assert.equal(evaluateCiRuns([ciRun(), ciRun({ id: 2, conclusion: "failure" })], SHA), "failure");
+});
+
+test("CI started for a bot PR counts, but a pull_request run waiting for approval does not", () => {
+  const blocked = ciRun({ id: 9, conclusion: "action_required" });
+  const started = (extra) => ciRun({ id: 5, event: "workflow_dispatch", ...extra });
+  assert.equal(evaluateCiRuns([blocked, started()], SHA), "success");
+  assert.equal(evaluateCiRuns([blocked, started({ conclusion: "failure" })], SHA), "failure");
+  assert.equal(evaluateCiRuns([blocked, started({ status: "in_progress", conclusion: null })], SHA), "pending");
+  assert.equal(evaluateCiRuns([blocked, started({ head_sha: "b".repeat(40) })], SHA), "action_required");
+});
+
+test("merge gate waits for CI to finish but never past the timeout", async () => {
+  const run = (results, timeoutMs) => {
+    let calls = 0;
+    const lookup = async () => results[Math.min(calls++, results.length - 1)];
+    return waitForCiConclusion(lookup, { timeoutMs, intervalMs: 1 }).then((conclusion) => ({ conclusion, calls }));
+  };
+  assert.deepEqual(await run(["action_required", "pending", "success"], 5000), { conclusion: "success", calls: 3 });
+  assert.deepEqual(await run(["failure", "success"], 5000), { conclusion: "failure", calls: 1 });
+  assert.deepEqual(await run(["pending", "success"], 0), { conclusion: "pending", calls: 1 });
+  assert.equal((await run(["pending"], 20)).conclusion, "pending");
 });
 
 test("merge snapshot re-check honors labels, drafts and commits changed during review", () => {
@@ -52,6 +73,8 @@ test("workflows never assume CI success, default to manual merge, and rate-limit
   assert.ok(issueWorkflow.includes("types: [opened, labeled]"));
   assert.ok(issueWorkflow.includes("ISSUE_TRIGGER: ${{ github.event.action == 'opened' && 'opened' || 'approved' }}"));
   assert.ok(issueWorkflow.includes("github.event.label.name == 'codex-autofix'"));
+  assert.ok(issueWorkflow.includes("gh workflow run ci.yml"));
+  assert.ok(readWorkflow("ci.yml").includes("workflow_dispatch:"));
 });
 
 test("external actions are pinned to full SHAs and release tools install from the lockfile", () => {

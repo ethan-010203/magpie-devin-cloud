@@ -136,6 +136,7 @@ jobs:
       contents: write
       pull-requests: write
       issues: write
+      actions: write
     outputs:
       created_pr: ${{ steps.apply.outputs.created_pr }}
       pr_number: ${{ steps.apply.outputs.pr_number }}
@@ -176,6 +177,15 @@ jobs:
           CODEX_ISSUE_OUT_DIR: /tmp/codex-issue-out
           PR_CONTEXT_DIR: codex-pr-input
         run: node .github/scripts/issue-gate.mjs apply
+
+      - name: Start CI for the autofix branch
+        if: steps.apply.outputs.created_pr == 'true'
+        # Without a CI result the merge gate stays closed, so a failure here is safe.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ needs.prepare-issue.outputs.issue_number }}
+        run: gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "codex/issue-$ISSUE_NUMBER"
 
       - name: Upload autofix PR context for independent read-only review
         if: steps.apply.outputs.created_pr == 'true'
@@ -275,6 +285,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           CODEX_MODEL: ${{ vars.CODEX_MODEL || 'gpt-6.2-sol' }}
           AUTO_MERGE: ${{ vars.AUTO_MERGE_ENABLED == 'true' && (github.event_name != 'workflow_dispatch' || inputs.auto_merge) }}
+          CI_WAIT_SECONDS: "300"
           PR_CONTEXT_DIR: codex-pr-input
           CODEX_OUTPUT_PATH: /tmp/codex-out/codex-review-result.json
         run: node .github/scripts/pr-review-gate.mjs finalize
