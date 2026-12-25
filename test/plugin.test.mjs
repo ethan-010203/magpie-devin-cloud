@@ -2060,6 +2060,12 @@ test("v0.8.2: session/new defaults cwd to '/' (no local path leak) and honors ex
   }
 });
 
+test("session cwd preserves POSIX absolute paths across host platforms", async () => {
+  const { resolveSessionCwd } = await import("../cloud-client.mjs");
+  assert.equal(resolveSessionCwd("/"), "/");
+  assert.equal(resolveSessionCwd("/workspace/../repo"), "/repo");
+});
+
 test("v0.8.2: mid-stream resume replays a completed offline turn without duplicating the prefix", async () => {
   const client = new DevinCloudClient({
     token: "dummy",

@@ -534,12 +534,16 @@ function defaultTurnTimeoutMs() {
   return Number.isFinite(v) && v >= 0 ? v : DEFAULT_TURN_TIMEOUT_MS;
 }
 
-function resolveSessionCwd(value = "") {
+export function resolveSessionCwd(value = "") {
   const raw = String(value || process.env.MAGPIE_DEVIN_CLOUD_CWD || "").trim();
   // Default to "/" (valid POSIX absolute path for Devin's cloud Linux sandbox)
   // so local user home directories / process.cwd() are never leaked to Devin
   // Cloud or persisted to disk unless MAGPIE_DEVIN_CLOUD_CWD is explicitly set.
   if (!raw) return "/";
+  // ACP runs in Devin's POSIX environment. Preserve POSIX absolute paths when
+  // the plugin itself runs on Windows, where path.resolve("/workspace") would
+  // otherwise convert them to a local drive path.
+  if (raw.startsWith("/")) return path.posix.normalize(raw);
   return path.resolve(raw);
 }
 
