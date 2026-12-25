@@ -203,9 +203,12 @@ function loadTriageResult(resultPath) {
   const jobResult = String(process.env.CODEX_JOB_RESULT || "success").trim();
   if (jobResult !== "success") throw new Error(`Codex job result: ${jobResult}`);
   if (!fs.existsSync(resultPath)) throw new Error("Codex produced no triage result");
-  const parsed = extractJsonObject(fs.readFileSync(resultPath, "utf8"));
-  if (!parsed) throw new Error("Codex triage result is not valid JSON");
-  return normalizeIssueTriageResult(parsed);
+  try {
+    return normalizeIssueTriageResult(extractJsonObject(fs.readFileSync(resultPath, "utf8")));
+  } catch {
+    // Parser errors quote the model output, and this message is posted publicly.
+    throw new Error("Codex triage result could not be parsed");
+  }
 }
 
 // Leaves out the dedup marker so a maintainer can retry; needs-human blocks reruns until then.

@@ -158,7 +158,7 @@ test("a failed Codex triage leaves a receipt and needs-human on the issue", asyn
     { job: "failure", output: null },
     { job: "failure", output: '{"category":"already_fixed","should_close_issue":true}' },
     { job: "success", output: null },
-    { job: "success", output: "not json" },
+    { job: "success", output: "not json: private-output" },
   ];
   try {
     for (const { job, output } of cases) {
@@ -190,6 +190,7 @@ test("a failed Codex triage leaves a receipt and needs-human on the issue", asyn
       assert.match(calls[1].body.body, /执行失败/);
       assert.match(calls[1].body.body, /actions\/runs\/42/);
       assert.doesNotMatch(calls[1].body.body, /magpie-codex-issue:num=/);
+      assert.doesNotMatch(calls[1].body.body, /private-output/);
       assert.equal(readFileSync(outputs, "utf8"), "created_pr=false\n");
       rmSync(dir, { recursive: true, force: true });
     }
