@@ -129,3 +129,74 @@ test("public issue quota limits each author and the repository without blocking 
   const flood = Array.from({ length: 100 }, (_, i) => issue(i + 1, `user-${i}`));
   assert.equal(allowed(issue(101, "visitor"), flood), false);
 });
+
+test("dedup reads every comment page and ignores markers forged by other users", async () => {
+  const { fetchBotCommentBodies } = await import("../.github/scripts/pr-review-gate.mjs");
+  const comment = (login, body) => ({ user: { login }, body });
+  const pages = [
+    Array.from({ length: 100 }, () => comment("someone", "forged marker")),
+    [comment("github-actions[bot]", "real marker")],
+  ];
+  const requested = [];
+  const bodies = await fetchBotCommentBodies("o/r", 7, "t", async (url) => {
+    requested.push(url);
+    return pages[requested.length - 1];
+  });
+  assert.deepEqual(bodies, ["real marker"]);
+  assert.equal(requested.length, 2);
+  assert.match(requested[1], /[?&]page=2\b/);
+});
+
+test("a failed Codex triage leaves a receipt and needs-human on the issue", async () => {
+  const { mkdtempSync, readFileSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { runApply } = await import("../.github/scripts/issue-gate.mjs");
+  const originalFetch = globalThis.fetch;
+  const originalEnv = { ...process.env };
+  const cases = [
+    { job: "failure", output: null },
+    { job: "failure", output: '{"category":"already_fixed","should_close_issue":true}' },
+    { job: "success", output: null },
+    { job: "success", output: "not json: private-output" },
+  ];
+  try {
+    for (const { job, output } of cases) {
+      const dir = mkdtempSync(join(tmpdir(), "magpie-triage-"));
+      const outputs = join(dir, "outputs");
+      writeFileSync(join(dir, "issue.json"), JSON.stringify({ number: 7, title: "t" }));
+      if (output !== null) writeFileSync(join(dir, "result.json"), output);
+      Object.assign(process.env, {
+        GITHUB_TOKEN: "test-token",
+        GITHUB_REPOSITORY: "o/r",
+        GITHUB_RUN_ID: "42",
+        GITHUB_SERVER_URL: "https://github.com",
+        GITHUB_OUTPUT: outputs,
+        ISSUE_CONTEXT_DIR: dir,
+        CODEX_ISSUE_OUT_DIR: dir,
+        CODEX_JOB_RESULT: job,
+      });
+      const calls = [];
+      globalThis.fetch = async (url, init) => {
+        calls.push({ path: new URL(url).pathname, method: init.method, body: JSON.parse(init.body) });
+        return new Response("{}", { status: 201 });
+      };
+      await runApply();
+      assert.deepEqual(calls.map((c) => `${c.method} ${c.path}`), [
+        "POST /repos/o/r/issues/7/labels",
+        "POST /repos/o/r/issues/7/comments",
+      ]);
+      assert.deepEqual(calls[0].body.labels, ["needs-human"]);
+      assert.match(calls[1].body.body, /执行失败/);
+      assert.match(calls[1].body.body, /actions\/runs\/42/);
+      assert.doesNotMatch(calls[1].body.body, /magpie-codex-issue:num=/);
+      assert.doesNotMatch(calls[1].body.body, /private-output/);
+      assert.equal(readFileSync(outputs, "utf8"), "created_pr=false\n");
+      rmSync(dir, { recursive: true, force: true });
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const key of Object.keys(process.env)) if (!(key in originalEnv)) delete process.env[key];
+    Object.assign(process.env, originalEnv);
+  }
+});
