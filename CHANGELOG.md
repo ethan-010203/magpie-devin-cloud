@@ -1,3 +1,10 @@
+## [0.8.5](https://github.com/ethan-010203/magpie-devin-cloud/compare/v0.8.4...v0.8.5) (2026-12-25)
+
+
+### Bug Fixes
+
+* preserve cwd when recycling Devin sessions ([e4712e7](https://github.com/ethan-010203/magpie-devin-cloud/commit/e4712e727b7f3af57b92c93339111f5bde47f7a6))
+
 ## [0.8.4](https://github.com/ethan-010203/magpie-devin-cloud/compare/v0.8.3...v0.8.4) (2026-12-25)
 
 
