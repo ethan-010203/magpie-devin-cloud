@@ -670,7 +670,9 @@ export class DevinCloudClient {
         ...data,
         sessions: data.sessions.filter(sameCwd),
         recycledSlots: Array.isArray(data.recycledSlots) ? data.recycledSlots.filter(sameCwd) : [],
+        // Bare IDs carry no cwd, so they may belong to another workspace.
         ownedSessionIds: [],
+        pendingArchiveIds: [],
       };
     }
     const now = Date.now();

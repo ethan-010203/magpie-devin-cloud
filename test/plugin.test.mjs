@@ -2984,7 +2984,7 @@ test("upgrading migrates each workspace's own sessions from the old default cach
     assert.deepEqual(activeIds(same), ["same"]);
     assert.deepEqual(slotIds(same), ["slot_same"]);
     assert.deepEqual([...same.ownedSessionIds].sort(), ["expired_same", "same", "slot_same"]);
-    assert.deepEqual([...same._staleSessionIdsToArchive].sort(), ["expired_same", "retired"]);
+    assert.deepEqual(same._staleSessionIdsToArchive, ["expired_same"]);
     assert.notEqual(same.sessionStorePath, legacyPath);
     assert.equal(fs.existsSync(same.sessionStorePath), true);
 
@@ -3010,6 +3010,7 @@ test("upgrading with an explicit cache file keeps only the current workspace's s
     const same = open("/workspace/same", { sessionStorePath });
     assert.deepEqual(activeIds(same), ["same"]);
     assert.deepEqual(slotIds(same), ["slot_same"]);
+    assert.deepEqual(same._staleSessionIdsToArchive, ["expired_same"]);
     assert.deepEqual(activeIds(open("/workspace/other", { sessionStorePath })), []);
   });
 });
