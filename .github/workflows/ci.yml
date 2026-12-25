@@ -44,7 +44,10 @@ jobs:
       - name: Check whitespace & conflict markers
         env:
           BASE: ${{ github.event_name == 'push' && github.event.before || 'origin/main' }}
-        run: git diff --check "$BASE...HEAD"
+        run: |
+          # The previous commit is missing after a force push or on a new branch.
+          git cat-file -e "$BASE^{commit}" 2>/dev/null || BASE=HEAD^
+          git diff --check "$BASE...HEAD"
 
       - name: Verify package tarball contents
         run: npm pack --dry-run
