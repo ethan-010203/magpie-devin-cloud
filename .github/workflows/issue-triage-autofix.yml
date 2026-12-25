@@ -2,7 +2,7 @@ name: Codex Issue Triage & Auto-Fix
 
 on:
   issues:
-    types: [opened]
+    types: [opened, labeled]
   workflow_dispatch:
     inputs:
       issue_number:
@@ -12,15 +12,21 @@ on:
       auto_merge:
         description: "Automatically merge generated fix PR if independent review passes"
         required: false
-        default: true
+        default: false
         type: boolean
 
 concurrency:
-  group: issue-autofix-${{ github.event.issue.number || inputs.issue_number }}
+  # Unrelated labels get their own group so they cannot cancel a queued autofix run.
+  group: issue-autofix-${{ github.event.issue.number || inputs.issue_number }}${{ github.event.action == 'labeled' && github.event.label.name != 'codex-autofix' && format('-ignored-{0}', github.run_id) || '' }}
   cancel-in-progress: false
 
 jobs:
   prepare-issue:
+    # New issues run within the quota in issue-gate.mjs; a maintainer's label skips it.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.action == 'opened' ||
+      github.event.label.name == 'codex-autofix'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -30,13 +36,13 @@ jobs:
       issue_number: ${{ steps.prepare.outputs.issue_number }}
     steps:
       - name: Checkout trusted main branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: main
           persist-credentials: false
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
 
@@ -46,12 +52,13 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
+          ISSUE_TRIGGER: ${{ github.event.action == 'opened' && 'opened' || 'approved' }}
           ISSUE_CONTEXT_DIR: codex-issue-input
         run: node .github/scripts/issue-gate.mjs prepare
 
       - name: Upload issue context artifact
         if: steps.prepare.outputs.should_process == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: issue-context-${{ steps.prepare.outputs.issue_number }}
           path: codex-issue-input/
@@ -68,25 +75,25 @@ jobs:
       contents: read
     steps:
       - name: Checkout trusted main branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: main
           persist-credentials: false
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
 
       - name: Download issue context artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: issue-context-${{ needs.prepare-issue.outputs.issue_number }}
           path: codex-issue-input
 
       - name: Run OpenAI Codex Issue Triage & Fix (gpt-6.2-sol via codex.surf)
         id: run_codex
-        uses: openai/codex-action@v1
+        uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11 # v1.16
         with:
           openai-api-key: ${{ secrets.CODEX_API_KEY }}
           responses-api-endpoint: ${{ secrets.CODEX_RESPONSES_ENDPOINT }}
@@ -112,7 +119,7 @@ jobs:
 
       - name: Upload Codex triage & patch artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: codex-issue-out-${{ needs.prepare-issue.outputs.issue_number }}
           path: /tmp/codex-issue-out/
@@ -135,25 +142,25 @@ jobs:
       head_sha: ${{ steps.apply.outputs.head_sha }}
     steps:
       - name: Checkout trusted main branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: main
           fetch-depth: 0
           persist-credentials: false
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
 
       - name: Download issue context artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: issue-context-${{ needs.prepare-issue.outputs.issue_number }}
           path: codex-issue-input
 
       - name: Download Codex triage & patch artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         continue-on-error: true
         with:
           name: codex-issue-out-${{ needs.prepare-issue.outputs.issue_number }}
@@ -172,7 +179,7 @@ jobs:
 
       - name: Upload autofix PR context for independent read-only review
         if: steps.apply.outputs.created_pr == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: autofix-pr-context-${{ steps.apply.outputs.pr_number }}-${{ steps.apply.outputs.head_sha }}
           path: codex-pr-input/
@@ -188,19 +195,19 @@ jobs:
       contents: read
     steps:
       - name: Checkout trusted main branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: main
           persist-credentials: false
 
       - name: Download autofix PR context artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: autofix-pr-context-${{ needs.create-autofix-pr-or-reply.outputs.pr_number }}-${{ needs.create-autofix-pr-or-reply.outputs.head_sha }}
           path: codex-pr-input
 
       - name: Run independent read-only Codex Review on autofix PR
-        uses: openai/codex-action@v1
+        uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11 # v1.16
         with:
           openai-api-key: ${{ secrets.CODEX_API_KEY }}
           responses-api-endpoint: ${{ secrets.CODEX_RESPONSES_ENDPOINT }}
@@ -215,7 +222,7 @@ jobs:
 
       - name: Upload independent Codex review artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: autofix-codex-review-${{ needs.create-autofix-pr-or-reply.outputs.pr_number }}-${{ needs.create-autofix-pr-or-reply.outputs.head_sha }}
           path: /tmp/codex-review-result.json
@@ -232,29 +239,30 @@ jobs:
       contents: write
       pull-requests: write
       issues: write
+      actions: read
     outputs:
       merged: ${{ steps.finalize.outputs.merged }}
       pr_number: ${{ steps.finalize.outputs.pr_number }}
     steps:
       - name: Checkout trusted main branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: main
           persist-credentials: false
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
 
       - name: Download autofix PR context artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: autofix-pr-context-${{ needs.create-autofix-pr-or-reply.outputs.pr_number }}-${{ needs.create-autofix-pr-or-reply.outputs.head_sha }}
           path: codex-pr-input
 
       - name: Download independent Codex review artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         continue-on-error: true
         with:
           name: autofix-codex-review-${{ needs.create-autofix-pr-or-reply.outputs.pr_number }}-${{ needs.create-autofix-pr-or-reply.outputs.head_sha }}
@@ -265,9 +273,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          CI_CONCLUSION: success
           CODEX_MODEL: ${{ vars.CODEX_MODEL || 'gpt-6.2-sol' }}
-          AUTO_MERGE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.auto_merge) || 'true' }}
+          AUTO_MERGE: ${{ vars.AUTO_MERGE_ENABLED == 'true' && (github.event_name != 'workflow_dispatch' || inputs.auto_merge) }}
           PR_CONTEXT_DIR: codex-pr-input
           CODEX_OUTPUT_PATH: /tmp/codex-out/codex-review-result.json
         run: node .github/scripts/pr-review-gate.mjs finalize

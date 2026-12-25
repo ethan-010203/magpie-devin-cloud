@@ -17,6 +17,12 @@ import { extractJsonObject } from "./pr-review-gate.mjs";
 const ISSUE_MARKER_PREFIX = "<!-- magpie-codex-issue:num=";
 const SKIP_LABELS = new Set(["needs-human", "wontfix", "no-autofix", "duplicate", "invalid"]);
 
+const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+const QUOTA_WINDOW_MS = 24 * 60 * 60 * 1000;
+const QUOTA_PAGE_SIZE = 100;
+const MAX_ISSUES_PER_AUTHOR = 3;
+const MAX_ISSUES_PER_REPO = 20;
+
 function requiredEnv(name) {
   const value = String(process.env[name] || "").trim();
   if (!value) throw new Error(`Missing required environment variable: ${name}`);
@@ -92,6 +98,35 @@ function buildFilesListFromDiff(diffText) {
   }));
 }
 
+// Limits paid Codex runs triggered by the public. Ranking by issue number keeps
+// the result stable when many issues are opened at the same time.
+export function evaluateTriageQuota(issue, recentIssues) {
+  if (TRUSTED_ASSOCIATIONS.has(issue.author_association)) return { allowed: true, reason: "trusted author" };
+  const list = Array.isArray(recentIssues) ? recentIssues : [];
+  const cutoff = Date.parse(issue.created_at) - QUOTA_WINDOW_MS;
+  const inWindow = (item) => Date.parse(item.created_at) > cutoff;
+  if (list.length >= QUOTA_PAGE_SIZE && list.every(inWindow)) {
+    return { allowed: false, reason: "too many recent issues to count" };
+  }
+
+  const counts = new Map();
+  for (const item of new Map([...list, issue].map((i) => [i.number, i])).values()) {
+    if (item.pull_request || item.number > issue.number || !inWindow(item)) continue;
+    if (item.user?.type === "Bot" || TRUSTED_ASSOCIATIONS.has(item.author_association)) continue;
+    const login = String(item.user?.login || "");
+    counts.set(login, (counts.get(login) || 0) + 1);
+  }
+  if (counts.get(String(issue.user?.login || "")) > MAX_ISSUES_PER_AUTHOR) {
+    return { allowed: false, reason: `author exceeded ${MAX_ISSUES_PER_AUTHOR} issues in 24h` };
+  }
+  // Cap each author's share so one spammer cannot use up the whole repo quota.
+  const total = [...counts.values()].reduce((sum, n) => sum + Math.min(n, MAX_ISSUES_PER_AUTHOR), 0);
+  if (total > MAX_ISSUES_PER_REPO) {
+    return { allowed: false, reason: `repository exceeded ${MAX_ISSUES_PER_REPO} issues in 24h` };
+  }
+  return { allowed: true, reason: "within quota" };
+}
+
 async function runPrepare() {
   const token = requiredEnv("GITHUB_TOKEN");
   const repo = requiredEnv("GITHUB_REPOSITORY");
@@ -125,6 +160,20 @@ async function runPrepare() {
     console.log(`Issue #${issueNumber} already triaged; skipping duplicate run.`);
     writeGithubOutput("should_process", "false");
     return;
+  }
+
+  // A maintainer's label or manual run is explicit approval and skips the quota.
+  if (process.env.ISSUE_TRIGGER !== "approved") {
+    const recent = await githubApi(
+      `/repos/${repo}/issues?state=all&sort=created&direction=desc&per_page=${QUOTA_PAGE_SIZE}`,
+      { token },
+    );
+    const quota = evaluateTriageQuota(issue, recent);
+    if (!quota.allowed) {
+      console.log(`Issue #${issueNumber} skipped: ${quota.reason}. Add the codex-autofix label to run it.`);
+      writeGithubOutput("should_process", "false");
+      return;
+    }
   }
 
   fs.mkdirSync(outDir, { recursive: true });
@@ -254,7 +303,7 @@ async function runApply() {
         "- ✅ `npm test` 全部通过",
         "- ✅ `npm pack --dry-run` 包体检查通过",
         "",
-        `> 由 Codex Issue 自动化流水线（\`${model}\`）生成，即将进入独立只读二次审核与自动合并流程。`,
+        `> 由 Codex Issue 自动化流水线（\`${model}\`）生成，即将进入独立只读二次审核；默认由维护者确认后合并。`,
       ].join("\n");
 
       let pr;
@@ -323,7 +372,7 @@ async function runApply() {
             "",
             triage.reply_markdown,
             "",
-            `已自动通过本地语法/单测/安全红线并创建 PR #${pr.number}，正在进入独立只读二次审核与自动合并发版流程。`,
+            `已自动通过本地语法/单测/安全红线并创建 PR #${pr.number}，正在进入独立只读二次审核；默认由维护者确认后合并。`,
           ].join("\n"),
         },
         token,

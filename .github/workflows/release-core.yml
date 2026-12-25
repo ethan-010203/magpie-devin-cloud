@@ -16,14 +16,14 @@ jobs:
       pull-requests: write
     steps:
       - name: Checkout main with full history
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: main
           fetch-depth: 0
           persist-credentials: false
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
 
@@ -37,12 +37,8 @@ jobs:
       - name: Install semantic-release in isolated temp directory
         run: |
           mkdir -p /tmp/sr
-          npm install --no-save --prefix /tmp/sr \
-            semantic-release@24 \
-            @semantic-release/changelog@6 \
-            @semantic-release/npm@12 \
-            @semantic-release/git@10 \
-            @semantic-release/github@11
+          cp .github/release/package.json .github/release/package-lock.json /tmp/sr/
+          npm ci --ignore-scripts --prefix /tmp/sr
 
       - name: Run semantic-release
         env:
