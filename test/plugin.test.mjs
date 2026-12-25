@@ -868,6 +868,7 @@ test("v0.7.0 fixed-slot recycling (opt-in) reuses evicted slots across models an
     const client2 = new DevinCloudClient({
       token: "dummy",
       orgId: "org-recycle",
+      cwd: "/workspace/recycle-one",
       sessionStorePath: storePath,
     });
     assert.equal(client2.recycledSlots.length, 1);
@@ -1312,6 +1313,37 @@ test("v0.8.0: persisted session cache isolates accounts by token and endpoint", 
     else process.env.MAGPIE_CACHE_DIR = prevCacheDir;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("v0.8.0: persisted session cache isolates workspaces by cwd", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-dc-cwd-iso-"));
+  const sharedPath = path.join(tmpDir, "shared-sessions.json");
+  const first = new DevinCloudClient({
+    token: "tok_same",
+    orgId: "org_same",
+    cwd: "/workspace/first",
+    sessionStorePath: sharedPath,
+  });
+  first.sessions.set("pool:first", {
+    sessionId: "first_session",
+    poolKey: "pool:first",
+    cwd: "/workspace/first",
+    modelValue: "devin-auto",
+    declaredTools: new Map(),
+    seenMessageIds: new Set(),
+    lastUsedAt: Date.now(),
+  });
+  first.close();
+
+  const second = new DevinCloudClient({
+    token: "tok_same",
+    orgId: "org_same",
+    cwd: "/workspace/second",
+    sessionStorePath: sharedPath,
+  });
+  assert.equal(second.sessions.size, 0);
+  second.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
 test("v0.8.0: readDevinPluginAuth ignores legacy 'devin' provider and reads only 'devin-cloud'", () => {
@@ -2884,4 +2916,101 @@ test("a drop right after a complete replay still returns the full answer", async
   assert.equal(result?.text, "Hello world");
   assert.equal(emitted, "Hello world");
   assert.equal(connects, 1);
+});
+
+async function withLegacySessionCache(run) {
+  const { createHash } = await import("node:crypto");
+  const { ACP_URL } = await import("../cloud-client.mjs");
+  const sha = (value) => createHash("sha256").update(value).digest("hex");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-dc-legacy-"));
+  const env = {
+    MAGPIE_CACHE_DIR: dir,
+    MAGPIE_DEVIN_CLOUD_SESSION_FILE: undefined,
+    MAGPIE_DEVIN_CLOUD_PERSIST_SESSIONS: undefined,
+    MAGPIE_DEVIN_CLOUD_RECYCLE_SLOTS: "1",
+  };
+  const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+  const apply = (values) => {
+    for (const [key, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+  const url = ACP_URL || "wss://legacy.example.test/acp";
+  const fingerprint = sha(["org-legacy", sha("tok-legacy"), url].join(String.fromCharCode(0))).slice(0, 16);
+  const now = Date.now();
+  const session = (name, cwd, lastUsedAt = now) => ({ poolKey: `pool:${name}`, sessionId: name, cwd, lastUsedAt });
+  const slot = (sessionId, cwd) => ({ sessionId, cwd, slotTurns: 1, lastUsedAt: now });
+  const cache = {
+    version: 2,
+    scopeFingerprint: fingerprint,
+    sessions: [
+      session("same", "/workspace/same"),
+      session("other", "/workspace/other"),
+      session("unknown", undefined),
+      session("expired_same", "/workspace/same", 1),
+      session("expired_other", "/workspace/other", 1),
+    ],
+    recycledSlots: [slot("slot_same", "/workspace/same"), slot("slot_other", "/workspace/other")],
+    ownedSessionIds: ["same", "other", "unknown", "slot_same", "slot_other"],
+    pendingArchiveIds: ["retired"],
+  };
+  const clients = [];
+  const open = (cwd, options = {}) => {
+    const client = new DevinCloudClient({ token: "tok-legacy", orgId: "org-legacy", url, cwd, logger: {}, ...options });
+    clients.push(client);
+    return client;
+  };
+  try {
+    apply(env);
+    await run({ dir, fingerprint, cache, open });
+  } finally {
+    for (const client of clients) client.close();
+    apply(previous);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const activeIds = (client) => [...client.sessions.values()].map((entry) => entry.sessionId);
+const slotIds = (client) => client.recycledSlots.map((entry) => entry.sessionId);
+
+test("upgrading migrates each workspace's own sessions from the old default cache once", async () => {
+  await withLegacySessionCache(({ dir, fingerprint, cache, open }) => {
+    const legacyPath = path.join(dir, "magpie", `devin-cloud-sessions-${fingerprint}.json`);
+    fs.mkdirSync(path.dirname(legacyPath), { recursive: true });
+    fs.writeFileSync(legacyPath, JSON.stringify(cache));
+
+    const same = open("/workspace/same");
+    assert.deepEqual(activeIds(same), ["same"]);
+    assert.deepEqual(slotIds(same), ["slot_same"]);
+    assert.deepEqual([...same.ownedSessionIds].sort(), ["expired_same", "same", "slot_same"]);
+    assert.deepEqual(same._staleSessionIdsToArchive, ["expired_same"]);
+    assert.notEqual(same.sessionStorePath, legacyPath);
+    assert.equal(fs.existsSync(same.sessionStorePath), true);
+
+    const other = open("/workspace/other");
+    assert.deepEqual(activeIds(other), ["other"]);
+    assert.deepEqual(slotIds(other), ["slot_other"]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(legacyPath, "utf8")), JSON.parse(JSON.stringify(cache)));
+
+    same.sessions.clear();
+    same.recycledSlots = [];
+    same._savePersistedSessions();
+    const reopened = open("/workspace/same");
+    assert.deepEqual(activeIds(reopened), []);
+    assert.deepEqual(slotIds(reopened), []);
+  });
+});
+
+test("upgrading with an explicit cache file keeps only the current workspace's sessions", async () => {
+  await withLegacySessionCache(({ dir, cache, open }) => {
+    const sessionStorePath = path.join(dir, "shared.json");
+    fs.writeFileSync(sessionStorePath, JSON.stringify(cache));
+    assert.deepEqual(activeIds(open("/workspace/same", { sessionStorePath, token: "tok-different" })), []);
+    const same = open("/workspace/same", { sessionStorePath });
+    assert.deepEqual(activeIds(same), ["same"]);
+    assert.deepEqual(slotIds(same), ["slot_same"]);
+    assert.deepEqual(same._staleSessionIdsToArchive, ["expired_same"]);
+    assert.deepEqual(activeIds(open("/workspace/other", { sessionStorePath })), []);
+  });
 });
