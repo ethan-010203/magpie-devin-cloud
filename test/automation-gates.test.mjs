@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
 import { evaluateTriageQuota } from "../.github/scripts/issue-gate.mjs";
-import { decideAutoMerge, evaluateCiRuns, evaluateMergeSnapshot, waitForCiConclusion } from "../.github/scripts/pr-review-gate.mjs";
+import { decideAutoMerge, evaluateCiRuns, evaluateMergeSnapshot, linkedIssueNumbers, waitForCiConclusion } from "../.github/scripts/pr-review-gate.mjs";
 
 const SHA = "a".repeat(40);
 const WORKFLOWS = new URL("../.github/workflows/", import.meta.url);
@@ -27,6 +27,20 @@ test("CI started for a bot PR counts, but a pull_request run waiting for approva
   assert.equal(evaluateCiRuns([blocked, started({ conclusion: "failure" })], SHA), "failure");
   assert.equal(evaluateCiRuns([blocked, started({ status: "in_progress", conclusion: null })], SHA), "pending");
   assert.equal(evaluateCiRuns([blocked, started({ head_sha: "b".repeat(40) })], SHA), "action_required");
+});
+
+test("a passing CI run cannot hide a failed or unfinished run of the other event", () => {
+  const started = ciRun({ id: 9, event: "workflow_dispatch" });
+  assert.equal(evaluateCiRuns([started, ciRun()], SHA), "success");
+  assert.equal(evaluateCiRuns([started, ciRun({ conclusion: "failure" })], SHA), "failure");
+  assert.equal(evaluateCiRuns([started, ciRun({ status: "in_progress", conclusion: null })], SHA), "pending");
+  assert.equal(evaluateCiRuns([started, ciRun({ conclusion: "failure" }), ciRun({ id: 2 })], SHA), "success");
+});
+
+test("only issues linked with a closing keyword are closed after an automatic merge", () => {
+  assert.deepEqual(linkedIssueNumbers("Closes #13\n\nFixes: #14, refs #15, see #16, closes #13"), [13, 14]);
+  assert.deepEqual(linkedIssueNumbers(""), []);
+  assert.deepEqual(linkedIssueNumbers(undefined), []);
 });
 
 test("merge gate waits for CI to finish but never past the timeout", async () => {
