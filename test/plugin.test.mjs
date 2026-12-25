@@ -695,6 +695,158 @@ test("DevinCloudClient reuses plain 0-tool sessions by append-only prefix hash (
   client.close();
 });
 
+test("DevinCloudClient keeps a completed reuse session alive across Abort and passes cancelled IDs forward", async () => {
+  const client = new DevinCloudClient({ token: "dummy", orgId: "org-abort-reuse", sessionStorePath: null });
+  const controller = new AbortController();
+  const sent = [];
+  const cancelled = [];
+  const archived = [];
+  let releaseCancel;
+  const cancelPending = new Promise((resolve) => {
+    releaseCancel = resolve;
+  });
+  let createCalls = 0;
+  let sendCalls = 0;
+  client.ws = { readyState: 1 };
+  client.connect = async () => {};
+  client.createSession = async () => ({
+    sessionId: `abort_${++createCalls}`,
+    configOptions: [{ configId: "devin_version", options: [{ value: "devin-opus-5-6-fast" }] }],
+  });
+  client.setSessionModel = async () => {};
+  client._rpc = async (method, params) => {
+    if (method === "session/cancel") {
+      cancelled.push(params.sessionId);
+      await cancelPending;
+    }
+    return {};
+  };
+  client.archiveSession = async (sid) => {
+    archived.push(sid);
+  };
+  client._sendChunkedPrompt = async ({ promptText, onText, signal, priorMessageIds }) => {
+    sendCalls += 1;
+    sent.push({ promptText, priorMessageIds: new Set(priorMessageIds || []) });
+    if (sendCalls === 2) {
+      return new Promise((_, reject) => {
+        signal.addEventListener("abort", () => {
+          void client.cancelSession("abort_1");
+          const error = new Error("Devin Cloud request aborted");
+          error._aborted = true;
+          error._messageIds = ["cancelled-turn-fragment"];
+          reject(error);
+        }, { once: true });
+      });
+    }
+    onText?.(sendCalls === 1 ? "A1" : "A3");
+    return {
+      text: sendCalls === 1 ? "A1" : "A3",
+      thought: "",
+      stopReason: "end_turn",
+      messageIds: new Set([`m${sendCalls}`]),
+    };
+  };
+
+  const spec = resolveCloudModel("claude-opus-5.6-fast");
+  const base = {
+    system: "Coding",
+    tools: [],
+    toolChoice: { mode: "auto", name: null },
+    sessionHint: "abort-reuse",
+  };
+  await client.chatBridged({
+    model: spec,
+    canonical: { ...base, messages: [{ role: "user", text: "U1", images: [] }] },
+  });
+
+  const abortedTurn = client.chatBridged({
+    model: spec,
+    signal: controller.signal,
+    canonical: {
+      ...base,
+      messages: [
+        { role: "user", text: "U1", images: [] },
+        { role: "assistant", text: "A1", toolCalls: [] },
+        { role: "user", text: "U2", images: [] },
+      ],
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  controller.abort();
+  await assert.rejects(abortedTurn, /aborted/);
+
+  const entry = [...client.sessions.values()].find((item) => item.sessionId === "abort_1");
+  assert.equal(createCalls, 1);
+  assert.deepEqual(cancelled, ["abort_1"]);
+  assert.deepEqual(archived, []);
+  assert.ok(entry);
+  assert.equal(entry.sessionId, "abort_1");
+  assert.equal(entry.seenMessageIds.has("cancelled-turn-fragment"), true);
+
+  const thirdPending = client.chatBridged({
+    model: spec,
+    canonical: {
+      ...base,
+      messages: [
+        { role: "user", text: "U1", images: [] },
+        { role: "assistant", text: "A1", toolCalls: [] },
+        { role: "user", text: "U2", images: [] },
+        { role: "user", text: "U3", images: [] },
+      ],
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(sendCalls, 2);
+  releaseCancel();
+  const third = await thirdPending;
+  assert.equal(third.sessionId, "abort_1");
+  assert.equal(createCalls, 1);
+  assert.equal(sent[2].priorMessageIds.has("cancelled-turn-fragment"), true);
+  assert.equal(sent[2].promptText.includes("U3"), true);
+  client.close();
+});
+
+test("DevinCloudClient still archives a first-turn Abort and non-Abort reuse errors", async () => {
+  const client = new DevinCloudClient({ token: "dummy", orgId: "org-abort-cleanup", sessionStorePath: null });
+  const archived = [];
+  let createCalls = 0;
+  let sendCalls = 0;
+  client.ws = { readyState: 1 };
+  client.connect = async () => {};
+  client.createSession = async () => ({
+    sessionId: `cleanup_${++createCalls}`,
+    configOptions: [{ configId: "devin_version", options: [{ value: "devin-opus-5-6-fast" }] }],
+  });
+  client.setSessionModel = async () => {};
+  client.archiveSession = async (sid) => archived.push(sid);
+  client._sendChunkedPrompt = async ({ signal }) => {
+    sendCalls += 1;
+    if (sendCalls === 1) {
+      const error = new Error("Devin Cloud request aborted");
+      error._aborted = true;
+      throw error;
+    }
+    throw new Error("non-abort turn failure");
+  };
+  const spec = resolveCloudModel("claude-opus-5.6-fast");
+  await assert.rejects(
+    client.chatBridged({
+      model: spec,
+      signal: AbortSignal.abort(),
+      canonical: { system: "", messages: [{ role: "user", text: "first", images: [] }], tools: [], toolChoice: { mode: "auto", name: null }, sessionHint: "first-abort" },
+    }),
+  );
+  await assert.rejects(
+    client.chatBridged({
+      model: spec,
+      canonical: { system: "", messages: [{ role: "user", text: "second", images: [] }], tools: [], toolChoice: { mode: "auto", name: null }, sessionHint: "non-abort" },
+    }),
+  );
+  assert.deepEqual(archived, ["cleanup_1", "cleanup_2"]);
+  assert.equal(client.sessions.size, 0);
+  client.close();
+});
+
 test("resolveAcpLocale respects explicit env, LANG, and macOS AppleLanguages", () => {
   assert.equal(
     resolveAcpLocale({ env: { MAGPIE_DEVIN_CLOUD_LOCALE: "zh-CN", LANG: "en_US.UTF-8" }, platform: "linux" }),

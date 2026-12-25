@@ -65,6 +65,7 @@ const SLEEP_SETTLE_GUARD_MS = 9_000;
 const MAX_RECYCLED_SLOT_AGE_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_PROTOCOL_REFRESH_TURNS = 20;
 const DEFAULT_MAX_SLOT_TURNS = 100;
+const CANCEL_SETTLE_TIMEOUT_MS = 5_000;
 
 // Fallback model catalog with accurate context/output windows and provider info.
 // Live `session/new` configOptions dynamically enrich and extend this list.
@@ -615,6 +616,7 @@ export class DevinCloudClient {
     this._creatingSessions = new Map();
     this._staleSessionIdsToArchive = [];
     this._pendingArchiveRetries = new Map();
+    this._cancelSettles = new Map();
     this.nativeSessionTools = new Map();
     this.nativeCalls = new Map();
     this.closedByUser = false;
@@ -1482,7 +1484,45 @@ export class DevinCloudClient {
   }
 
   cancelSession(sessionId) {
-    return this._rpc("session/cancel", { sessionId }, 5000).catch(() => undefined);
+    const sid = String(sessionId || "");
+    if (!sid) return Promise.resolve(undefined);
+    const pending = this._rpc("session/cancel", { sessionId: sid }, 5000).catch(() => undefined);
+    this._cancelSettles.set(sid, pending);
+    void pending.finally(() => {
+      if (this._cancelSettles.get(sid) === pending) this._cancelSettles.delete(sid);
+    });
+    return pending;
+  }
+
+  async _waitForCancelSettle(sessionId, signal, timeoutMs = CANCEL_SETTLE_TIMEOUT_MS) {
+    const pending = this._cancelSettles.get(String(sessionId || ""));
+    if (!pending) return;
+    let timer = null;
+    let onAbort = null;
+    try {
+      await Promise.race([
+        pending,
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+        }),
+        ...(signal
+          ? [
+              new Promise((_, reject) => {
+                onAbort = () => {
+                  const error = new Error("Devin Cloud request aborted while waiting for cancellation");
+                  error._aborted = true;
+                  reject(error);
+                };
+                if (signal.aborted) onAbort();
+                else signal.addEventListener("abort", onAbort, { once: true });
+              }),
+            ]
+          : []),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+    }
   }
 
   sleepSession(sessionId) {
@@ -1980,6 +2020,7 @@ export class DevinCloudClient {
         settled = true;
         cleanup();
         const err = error instanceof Error ? error : new Error(String(error));
+        if (turnMessageIds.size > 0) err._messageIds = [...turnMessageIds];
         if (!err.httpStatus) err.httpStatus = classifyErrorStatus(err);
         if (initialResolved) continuationReject(err);
         else {
@@ -2243,7 +2284,13 @@ export class DevinCloudClient {
 
       const onAbort = () => {
         void this.cancelSession(sessionId).catch(() => undefined);
-        fail(new Error("Devin Cloud request aborted"));
+        const err = new Error("Devin Cloud request aborted");
+        err._aborted = true;
+        // A missing socket is tolerated here because the caller may be using
+        // a transport adapter that does not expose readyState. A known closed
+        // socket must still follow the normal orphan-session cleanup path.
+        if (this.ws && !isOpen(this.ws)) err._transport = true;
+        fail(err);
       };
 
       if (signal) {
@@ -3092,6 +3139,9 @@ export class DevinCloudClient {
         wokeFromSleep = true;
         await this._waitIfSuspending(entry, signal);
       }
+      if (reusedSession && !resumeNative) {
+        await this._waitForCancelSettle(entry.sessionId, signal);
+      }
       let emittedAnything = false;
       let emittedTextOrTool = false;
       let turnPermissionCancels = 0;
@@ -3368,11 +3418,29 @@ export class DevinCloudClient {
       } catch (error) {
         entry.busy = false;
         this._notifySessionIdle(entry);
-        if (!ephemeral && this.sessions.get(poolKey) === entry) {
-          this.sessions.delete(poolKey);
+        const preserveAbortedReuse =
+          Boolean(error?._aborted) &&
+          Boolean(signal?.aborted) &&
+          reusedSession &&
+          !ephemeral &&
+          !resumeNative &&
+          !entry.isPlainWorker &&
+          Boolean(entry.lastAssistant) &&
+          !error?._transport &&
+          !isTransientSocketError(error);
+        if (preserveAbortedReuse) {
+          if (error?._messageIds) {
+            for (const id of error._messageIds) entry.seenMessageIds.add(String(id));
+          }
+          entry.lastUsedAt = Date.now();
           this._savePersistedSessions();
+        } else {
+          if (!ephemeral && this.sessions.get(poolKey) === entry) {
+            this.sessions.delete(poolKey);
+            this._savePersistedSessions();
+          }
+          this._archiveOrQueueSession(entry.sessionId, archive);
         }
-        this._archiveOrQueueSession(entry.sessionId, archive);
         error._emittedAnything = emittedAnything;
         error._wasReused = reusedSession || recycledSlot;
         throw error;
