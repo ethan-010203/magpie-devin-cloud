@@ -1789,6 +1789,57 @@ test("v0.8.1 (#8): dynamic model catalogs are strictly isolated per account+endp
   }
 });
 
+test("parallel native MCP tool calls get per-turn indexes from the client", async () => {
+  const client = new DevinCloudClient({ token: "dummy", orgId: "org-native-index", sessionStorePath: null });
+  const sessionId = "sess_native_index";
+  const streamed = [];
+  let ws;
+  const deliver = (message) => client._onMessage(ws, { data: JSON.stringify({ jsonrpc: "2.0", ...message }) });
+  const callTool = (id, name) =>
+    deliver({
+      id,
+      method: "mcp/message",
+      params: { sessionId, requestId: `req_${id}`, toolCallId: `call_${id}`, method: "tools/call", params: { name, arguments: { id } } },
+    });
+  ws = {
+    readyState: 1,
+    send(raw) {
+      const request = JSON.parse(raw);
+      if (request.method !== "session/prompt") return;
+      queueMicrotask(() => {
+        deliver({ id: request.id, result: { messageId: "u1" } });
+        callTool(901, "Read");
+        callTool(902, "Write");
+      });
+    },
+    close() {},
+  };
+  client.ws = ws;
+  client.initialized = true;
+  client.nativeSessionTools.set(sessionId, [{ name: "Read" }, { name: "Write" }]);
+  try {
+    const result = await client._promptOnSession({
+      sessionId,
+      promptText: "use tools",
+      nativeMcp: true,
+      onNativeToolCall: (call) => streamed.push(call),
+      timeoutMs: 5000,
+    });
+    client.close();
+    await assert.rejects(result.continuation, /closed/);
+    const summary = (calls) => calls.map(({ index, id, name }) => ({ index, id, name }));
+    const expected = [
+      { index: 0, id: "call_901", name: "Read" },
+      { index: 1, id: "call_902", name: "Write" },
+    ];
+    assert.equal(result.stopReason, "tool-calls");
+    assert.deepEqual(summary(streamed), expected);
+    assert.deepEqual(summary(result.nativeToolCalls), expected);
+  } finally {
+    client.close();
+  }
+});
+
 test("v0.8.1 (#2): native MCP sessions re-register local tools after WebSocket reconnect and reuse", async () => {
   const client = new DevinCloudClient({
     token: "dummy",

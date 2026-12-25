@@ -1877,6 +1877,9 @@ export class DevinCloudClient {
       continuationResolve = resolve;
       continuationReject = reject;
     });
+    // Nothing awaits this until tool results arrive, so a disconnect before then
+    // would be an unhandled rejection. Later awaits still see the error.
+    continuation.catch(() => undefined);
 
     const initial = new Promise((resolve, reject) => {
       let settled = false;
