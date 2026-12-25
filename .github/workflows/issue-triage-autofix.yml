@@ -14,6 +14,11 @@ on:
         required: false
         default: false
         type: boolean
+      revision_sha:
+        description: "Set by the workflow: rejected autofix commit to revise"
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   # Unrelated labels get their own group so they cannot cancel a queued autofix run.
@@ -53,6 +58,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
           ISSUE_TRIGGER: ${{ github.event.action == 'opened' && 'opened' || 'approved' }}
+          REVISION_SHA: ${{ inputs.revision_sha || '' }}
           ISSUE_CONTEXT_DIR: codex-issue-input
         run: node .github/scripts/issue-gate.mjs prepare
 
@@ -219,8 +225,41 @@ jobs:
           path: codex-pr-input
 
       - name: Run independent read-only Codex Review on autofix PR
+        id: run_codex
+        continue-on-error: true
         uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11 # v1.16
         with:
+          openai-api-key: ${{ secrets.CODEX_API_KEY }}
+          responses-api-endpoint: ${{ secrets.CODEX_RESPONSES_ENDPOINT }}
+          model: ${{ vars.CODEX_MODEL || 'gpt-6.3-astra' }}
+          effort: "high"
+          permission-profile: ":read-only"
+          safety-strategy: "drop-sudo"
+          allow-users: "*"
+          allow-bots: "true"
+          prompt-file: ".github/codex/review-prompt.md"
+          output-schema-file: ".github/codex/review-schema.json"
+          output-file: "/tmp/codex-review-result.json"
+
+      - name: Check whether the review needs a retry
+        id: review_check
+        run: |
+          if [ "$REVIEW_OUTCOME" = success ] && node -e 'JSON.parse(require("fs").readFileSync("/tmp/codex-review-result.json", "utf8"))' 2>/dev/null; then
+            echo "retry=false" >> "$GITHUB_OUTPUT"
+          else
+            rm -f /tmp/codex-review-result.json
+            mkdir -p "$RUNNER_TEMP/codex-home-retry"
+            echo "retry=true" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          REVIEW_OUTCOME: ${{ steps.run_codex.outcome }}
+
+      - name: Retry Codex review once
+        if: steps.review_check.outputs.retry == 'true'
+        uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11 # v1.16
+        with:
+          # The first run's proxy still owns the default Codex home.
+          codex-home: ${{ runner.temp }}/codex-home-retry
           openai-api-key: ${{ secrets.CODEX_API_KEY }}
           responses-api-endpoint: ${{ secrets.CODEX_RESPONSES_ENDPOINT }}
           model: ${{ vars.CODEX_MODEL || 'gpt-6.3-astra' }}
@@ -255,6 +294,7 @@ jobs:
       actions: read
     outputs:
       merged: ${{ steps.finalize.outputs.merged }}
+      needs_revision: ${{ steps.finalize.outputs.needs_revision }}
       pr_number: ${{ steps.finalize.outputs.pr_number }}
     steps:
       - name: Checkout trusted main branch
@@ -289,9 +329,27 @@ jobs:
           CODEX_MODEL: ${{ vars.CODEX_MODEL || 'gpt-6.3-astra' }}
           AUTO_MERGE: ${{ vars.AUTO_MERGE_ENABLED == 'true' && (github.event_name != 'workflow_dispatch' || inputs.auto_merge) }}
           CI_WAIT_SECONDS: "300"
+          AUTO_REVISE: "true"
           PR_CONTEXT_DIR: codex-pr-input
           CODEX_OUTPUT_PATH: /tmp/codex-out/codex-review-result.json
         run: node .github/scripts/pr-review-gate.mjs finalize
+
+  request-revision:
+    needs: [prepare-issue, create-autofix-pr-or-reply, merge-autofix-pr]
+    if: needs.merge-autofix-pr.outputs.needs_revision == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Start a revision run with the review feedback
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ needs.prepare-issue.outputs.issue_number }}
+          REVISION_SHA: ${{ needs.create-autofix-pr-or-reply.outputs.head_sha }}
+          AUTO_MERGE: ${{ github.event_name != 'workflow_dispatch' || inputs.auto_merge }}
+        run: >-
+          gh workflow run issue-triage-autofix.yml --repo "$GITHUB_REPOSITORY" --ref main
+          -f issue_number="$ISSUE_NUMBER" -f revision_sha="$REVISION_SHA" -f auto_merge="$AUTO_MERGE"
 
   release-after-autofix:
     needs: merge-autofix-pr

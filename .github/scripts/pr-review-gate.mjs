@@ -11,7 +11,10 @@ import path from "node:path";
 import { evaluatePrPolicy, parseUnifiedDiff } from "./pr-policy-gate.mjs";
 import { evaluateReviewQuota } from "./quota.mjs";
 
-const REVIEW_MARKER_PREFIX = "<!-- magpie-codex-review:sha=";
+export const REVIEW_MARKER_PREFIX = "<!-- magpie-codex-review:sha=";
+// Separate marker: a failed review must not stop the same commit from being reviewed again.
+const REVIEW_ERROR_MARKER_PREFIX = "<!-- magpie-codex-review-error:sha=";
+const MAX_AUTO_REVISIONS = 2;
 const CI_MARKER_PREFIX = "<!-- magpie-codex-ci:sha=";
 const QUOTA_MARKER = "<!-- magpie-codex-quota -->";
 const MAX_DIFF_FOR_CODEX_BYTES = 180_000;
@@ -134,6 +137,13 @@ export function decideAutoMerge({ ciPassed, policy, codexReview, autoMergeEnable
     return { merge: false, reason: `Codex 发现 ${codexReview.blocking_issues.length} 个阻塞问题` };
   }
   return { merge: true, reason: "CI、确定性安全红线与 Codex 审核全部通过" };
+}
+
+// Decides whether an autofix PR goes back to Codex. reviewCount includes this review.
+export function decideRevision({ codexReview, policy, merged, reviewCount }) {
+  if (merged || !policy?.passed || policy.stale) return "none";
+  if (codexReview?.decision !== "request_changes") return "none";
+  return reviewCount <= MAX_AUTO_REVISIONS ? "revise" : "exhausted";
 }
 
 export function filterValidInlineComments(inlineComments, diffText) {
@@ -338,6 +348,34 @@ async function loadMergePolicy(repo, meta, token) {
   }
 }
 
+// Removes needs-human once nothing else blocks the PR. A label added by a person
+// is a deliberate hold, so only the workflow's own label is removed.
+export async function clearStaleNeedsHuman({ repo, pr, files, diff, token }, request = githubApi) {
+  const isStale = (label) => String(label?.name || "").toLowerCase() === "needs-human";
+  const labels = pr.labels || [];
+  if (!labels.some(isStale)) return false;
+  const remaining = labels.filter((label) => !isStale(label));
+  if (!evaluatePrPolicy({ pr: { ...pr, labels: remaining }, files, diff }).passed) return false;
+  try {
+    let lastLabeled = null;
+    for (let page = 1; ; page += 1) {
+      const events = await request(`/repos/${repo}/issues/${pr.number}/events?per_page=100&page=${page}`, { token });
+      if (!Array.isArray(events)) return false;
+      for (const event of events) {
+        if (event?.event === "labeled" && isStale(event.label)) lastLabeled = event;
+      }
+      if (events.length < 100) break;
+    }
+    if (lastLabeled?.actor?.login !== "github-actions[bot]") return false;
+    await request(`/repos/${repo}/issues/${pr.number}/labels/needs-human`, { method: "DELETE", token });
+    pr.labels = remaining;
+    return true;
+  } catch (err) {
+    console.warn("[codex-gate] Removing needs-human failed (non-fatal):", err?.message || err);
+    return false;
+  }
+}
+
 async function runPrepare() {
   const token = requiredEnv("GITHUB_TOKEN");
   const repo = requiredEnv("GITHUB_REPOSITORY");
@@ -404,7 +442,9 @@ async function runPrepare() {
 
   // A manual run names the PR explicitly and skips the quota.
   if (!Number(process.env.PR_NUMBER || 0)) {
-    const reviewCount = comments.filter((body) => body.includes(REVIEW_MARKER_PREFIX)).length;
+    const reviewCount = comments.filter(
+      (body) => body.includes(REVIEW_MARKER_PREFIX) || body.includes(REVIEW_ERROR_MARKER_PREFIX),
+    ).length;
     const quota = evaluateReviewQuota(pr, reviewCount);
     if (!quota.allowed) {
       console.log(`PR #${pr.number} skipped: ${quota.reason}.`);
@@ -433,6 +473,7 @@ async function runPrepare() {
     token,
   });
 
+  await clearStaleNeedsHuman({ repo, pr, files, diff, token });
   const policy = evaluatePrPolicy({ pr, files, diff });
 
   fs.mkdirSync(outDir, { recursive: true });
@@ -551,6 +592,7 @@ async function runFinalize() {
 
   const commentBody = formatReviewComment({
     headSha,
+    marker: codexError ? `${REVIEW_ERROR_MARKER_PREFIX}${headSha} -->` : undefined,
     model,
     ciConclusion,
     policy,
@@ -573,6 +615,25 @@ async function runFinalize() {
       body: { labels: ["needs-human"] },
       token,
     }).catch(() => undefined);
+  }
+
+  if (process.env.AUTO_REVISE === "true") {
+    const bodies = await fetchBotCommentBodies(repo, prNumber, token);
+    const earlier = bodies.filter((body) => body.includes(REVIEW_MARKER_PREFIX) && !body.includes(headSha)).length;
+    const revision = decideRevision({ codexReview, policy, merged, reviewCount: earlier + 1 });
+    if (revision === "exhausted") {
+      await githubApi(`/repos/${repo}/issues/${prNumber}/labels`, {
+        method: "POST",
+        body: { labels: ["needs-human"] },
+        token,
+      });
+      await githubApi(`/repos/${repo}/issues/${prNumber}/comments`, {
+        method: "POST",
+        body: { body: `## 🤖 自动重改已停止\n\n已自动重改 ${MAX_AUTO_REVISIONS} 次，审查仍未通过，已转交人工处理。` },
+        token,
+      });
+    }
+    writeGithubOutput("needs_revision", revision === "revise" ? "true" : "false");
   }
 
   console.log(JSON.stringify({ prNumber, headSha, policyPassed: policy.passed, codexDecision: codexReview?.decision || null, merged, reason: mergeDecision.reason }));

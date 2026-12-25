@@ -12,13 +12,16 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { evaluatePrPolicy, parseUnifiedDiff } from "./pr-policy-gate.mjs";
-import { extractJsonObject, fetchBotCommentBodies } from "./pr-review-gate.mjs";
+import { REVIEW_MARKER_PREFIX, extractJsonObject, fetchBotCommentBodies } from "./pr-review-gate.mjs";
 import { QUOTA_PAGE_SIZE, evaluateTriageQuota } from "./quota.mjs";
 
 export { evaluateTriageQuota };
 
 const ISSUE_MARKER_PREFIX = "<!-- magpie-codex-issue:num=";
 const SKIP_LABELS = new Set(["needs-human", "wontfix", "no-autofix", "duplicate", "invalid"]);
+const QUEUE_LABEL = "codex-queued";
+const QUEUE_DELAY_MS = 24 * 60 * 60 * 1000;
+const MAX_QUEUED_PER_RUN = 5;
 
 function requiredEnv(name) {
   const value = String(process.env[name] || "").trim();
@@ -96,6 +99,56 @@ function buildFilesListFromDiff(diffText) {
   }));
 }
 
+// Takes the oldest queued issues, one per author, so one person cannot fill the queue run.
+export function pickQueuedIssues(issues, now = Date.now()) {
+  const authors = new Set();
+  const picked = [];
+  for (const issue of [...issues].sort((a, b) => a.number - b.number)) {
+    if (picked.length >= MAX_QUEUED_PER_RUN) break;
+    if (issue.pull_request || Date.parse(issue.created_at) > now - QUEUE_DELAY_MS) continue;
+    if ((issue.labels || []).some((l) => SKIP_LABELS.has(String(l?.name || "").toLowerCase()))) continue;
+    const login = String(issue.user?.login || "");
+    if (authors.has(login)) continue;
+    authors.add(login);
+    picked.push(issue);
+  }
+  return picked;
+}
+
+async function runDrain() {
+  const token = requiredEnv("GITHUB_TOKEN");
+  const repo = requiredEnv("GITHUB_REPOSITORY");
+  const queued = [];
+  for (let page = 1; ; page += 1) {
+    const batch = await githubApi(`/repos/${repo}/issues?state=open&labels=${QUEUE_LABEL}&per_page=100&page=${page}`, { token });
+    queued.push(...batch);
+    if (batch.length < 100) break;
+  }
+  for (const { number } of pickQueuedIssues(queued)) {
+    await githubApi(`/repos/${repo}/actions/workflows/issue-triage-autofix.yml/dispatches`, {
+      method: "POST",
+      body: { ref: "main", inputs: { issue_number: String(number), auto_merge: "true" } },
+      token,
+    });
+    // If this fails, the next run dispatches again and the triage marker stops the duplicate.
+    await githubApi(`/repos/${repo}/issues/${number}/labels/${QUEUE_LABEL}`, { method: "DELETE", token });
+    console.log(`Started triage for queued issue #${number}`);
+  }
+}
+
+// Returns null unless the reviewed commit is still the head of the autofix PR.
+export async function loadRevision({ repo, issueNumber, sha, token }, request = githubApi) {
+  const head = encodeURIComponent(`${repo.split("/")[0]}:codex/issue-${issueNumber}`);
+  const prs = await request(`/repos/${repo}/pulls?state=open&head=${head}`, { token });
+  const pr = (Array.isArray(prs) ? prs : []).find((p) => p.head?.sha === sha && p.head?.repo?.full_name === repo);
+  if (!pr) return null;
+  const comments = await fetchBotCommentBodies(repo, pr.number, token, request);
+  const review = comments.find((body) => body.includes(`${REVIEW_MARKER_PREFIX}${sha} -->`));
+  if (!review) return null;
+  const diff = await request(`/repos/${repo}/pulls/${pr.number}`, { accept: "application/vnd.github.v3.diff", token });
+  return { sha, prNumber: pr.number, review: review.slice(0, 12_000), diff };
+}
+
 async function runPrepare() {
   const token = requiredEnv("GITHUB_TOKEN");
   const repo = requiredEnv("GITHUB_REPOSITORY");
@@ -123,9 +176,17 @@ async function runPrepare() {
     return;
   }
 
+  const revisionSha = String(process.env.REVISION_SHA || "").trim();
+  const revision = revisionSha ? await loadRevision({ repo, issueNumber, sha: revisionSha, token }) : null;
+  if (revisionSha && !revision) {
+    console.log(`Autofix PR for issue #${issueNumber} is no longer at ${revisionSha}; skipping revision.`);
+    writeGithubOutput("should_process", "false");
+    return;
+  }
+
   const comments = await fetchBotCommentBodies(repo, issueNumber, token);
   const marker = `${ISSUE_MARKER_PREFIX}${issueNumber} -->`;
-  if (comments.some((body) => body.includes(marker))) {
+  if (!revision && comments.some((body) => body.includes(marker))) {
     console.log(`Issue #${issueNumber} already triaged; skipping duplicate run.`);
     writeGithubOutput("should_process", "false");
     return;
@@ -139,13 +200,26 @@ async function runPrepare() {
     );
     const quota = evaluateTriageQuota(issue, recent);
     if (!quota.allowed) {
-      console.log(`Issue #${issueNumber} skipped: ${quota.reason}. Add the codex-autofix label to run it.`);
+      console.log(`Issue #${issueNumber} queued: ${quota.reason}. Add the codex-autofix label to run it now.`);
+      await githubApi(`/repos/${repo}/issues/${issueNumber}/labels`, {
+        method: "POST",
+        body: { labels: [QUEUE_LABEL] },
+        token,
+      });
+      await githubApi(`/repos/${repo}/issues/${issueNumber}/comments`, {
+        method: "POST",
+        body: {
+          body: "## 🤖 已加入自动分诊队列\n\n今天的自动分诊额度已用完。这个 Issue 已排队，至少 24 小时后按顺序自动处理，无需重复提交。维护者可以添加 `codex-autofix` 标签立即处理。",
+        },
+        token,
+      });
       writeGithubOutput("should_process", "false");
       return;
     }
   }
 
   fs.mkdirSync(outDir, { recursive: true });
+  if (revision) fs.writeFileSync(path.join(outDir, "previous.diff"), revision.diff, "utf8");
   fs.writeFileSync(
     path.join(outDir, "issue.json"),
     JSON.stringify(
@@ -156,6 +230,7 @@ async function runPrepare() {
         author,
         labels,
         createdAt: issue.created_at || "",
+        ...(revision ? { revision: { sha: revision.sha, prNumber: revision.prNumber, review: revision.review } } : {}),
       },
       null,
       2,
@@ -181,7 +256,7 @@ function loadTriageResult(resultPath) {
 }
 
 // Leaves out the dedup marker so a maintainer can retry; needs-human blocks reruns until then.
-async function reportTriageFailure({ repo, issueNumber, model, token, error }) {
+async function reportTriageFailure({ repo, issueNumber, model, token, error, revision }) {
   const reason = String(error?.message || error).replace(/[`\r\n]+/g, " ").slice(0, 200);
   const server = process.env.GITHUB_SERVER_URL || "https://github.com";
   const runId = process.env.GITHUB_RUN_ID;
@@ -199,7 +274,9 @@ async function reportTriageFailure({ repo, issueNumber, model, token, error }) {
         `自动分析没有完成，已转交人工处理。原因：\`${reason}\``,
         ...(runId ? ["", `[查看运行记录](${server}/${repo}/actions/runs/${runId})`] : []),
         "",
-        "维护者如需重试：先移除 `needs-human` 标签，再重新添加 `codex-autofix` 标签。",
+        revision
+          ? `这次是按审查意见重改 PR #${revision.prNumber}，原 PR 没有变化，请维护者直接处理该 PR。`
+          : "维护者如需重试：先移除 `needs-human` 标签，再重新添加 `codex-autofix` 标签。",
       ].join("\n"),
     },
     token,
@@ -226,9 +303,11 @@ export async function runApply() {
     triage = loadTriageResult(resultPath);
   } catch (error) {
     writeGithubOutput("created_pr", "false");
-    await reportTriageFailure({ repo, issueNumber, model, token, error });
+    await reportTriageFailure({ repo, issueNumber, model, token, error, revision: issue.revision });
     return;
   }
+  // A revision that produces no fix must not close the issue while its PR is open.
+  if (issue.revision && triage.category !== "fixed_with_pr") triage.category = "needs_human";
   const patchText = fs.existsSync(patchPath) ? fs.readFileSync(patchPath, "utf8") : "";
 
   // Case 1: Codex proposed a concrete code/doc fix patch
@@ -266,6 +345,10 @@ export async function runApply() {
 
     const branchName = `codex/issue-${issueNumber}`;
     try {
+      // The push below replaces the branch, so stop if anyone pushed after the review.
+      if (issue.revision && execCmd("git", ["rev-parse", `origin/${branchName}`]).trim() !== issue.revision.sha) {
+        throw new Error("The autofix branch changed after the review");
+      }
       execCmd("git", ["checkout", "-B", branchName]);
       execCmd("git", ["apply", "--index", patchPath]);
 
@@ -379,7 +462,7 @@ export async function runApply() {
         body: {
           body: [
             marker,
-            `## 🤖 Codex 已生成自动修复 PR #${pr.number} (\`${model}\`)`,
+            `## 🤖 Codex 已${issue.revision ? "按审查意见更新" : "生成"}自动修复 PR #${pr.number} (\`${model}\`)`,
             "",
             triage.reply_markdown,
             "",
@@ -460,9 +543,9 @@ export async function runApply() {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const mode = process.argv[2];
-  const runner = mode === "prepare" ? runPrepare : mode === "apply" ? runApply : null;
+  const runner = { prepare: runPrepare, apply: runApply, drain: runDrain }[mode];
   if (!runner) {
-    console.error("Usage: node .github/scripts/issue-gate.mjs <prepare|apply>");
+    console.error("Usage: node .github/scripts/issue-gate.mjs <prepare|apply|drain>");
     process.exit(1);
   }
   runner().catch((err) => {

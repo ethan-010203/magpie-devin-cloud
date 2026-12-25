@@ -90,8 +90,40 @@ jobs:
 
       - name: Run OpenAI Codex Review (gpt-6.3-astra via codex.surf)
         id: run_codex
+        continue-on-error: true
         uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11 # v1.16
         with:
+          openai-api-key: ${{ secrets.CODEX_API_KEY }}
+          responses-api-endpoint: ${{ secrets.CODEX_RESPONSES_ENDPOINT }}
+          model: ${{ vars.CODEX_MODEL || 'gpt-6.3-astra' }}
+          effort: "high"
+          permission-profile: ":read-only"
+          safety-strategy: "drop-sudo"
+          allow-users: "*"
+          allow-bots: "true"
+          prompt-file: ".github/codex/review-prompt.md"
+          output-schema-file: ".github/codex/review-schema.json"
+          output-file: "/tmp/codex-review-result.json"
+
+      - name: Check whether the review needs a retry
+        id: review_check
+        run: |
+          if [ "$REVIEW_OUTCOME" = success ] && node -e 'JSON.parse(require("fs").readFileSync("/tmp/codex-review-result.json", "utf8"))' 2>/dev/null; then
+            echo "retry=false" >> "$GITHUB_OUTPUT"
+          else
+            rm -f /tmp/codex-review-result.json
+            mkdir -p "$RUNNER_TEMP/codex-home-retry"
+            echo "retry=true" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          REVIEW_OUTCOME: ${{ steps.run_codex.outcome }}
+
+      - name: Retry Codex review once
+        if: steps.review_check.outputs.retry == 'true'
+        uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11 # v1.16
+        with:
+          # The first run's proxy still owns the default Codex home.
+          codex-home: ${{ runner.temp }}/codex-home-retry
           openai-api-key: ${{ secrets.CODEX_API_KEY }}
           responses-api-endpoint: ${{ secrets.CODEX_RESPONSES_ENDPOINT }}
           model: ${{ vars.CODEX_MODEL || 'gpt-6.3-astra' }}

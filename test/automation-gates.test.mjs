@@ -248,6 +248,66 @@ test("automatic merges always produce a conventional commit title", async () => 
   assert.ok(long.endsWith(" (#7)"));
 });
 
+test("needs-human is removed only when the workflow added it and nothing else blocks", async () => {
+  const { clearStaleNeedsHuman } = await import("../.github/scripts/pr-review-gate.mjs");
+  const run = async (actor, filename = "README.md", extraLabels = []) => {
+    const pr = { number: 7, state: "open", labels: [{ name: "needs-human" }, ...extraLabels] };
+    const files = [{ filename, status: "modified", changes: 1, patch: "@@" }];
+    const diff = [`diff --git a/${filename} b/${filename}`, `--- a/${filename}`, `+++ b/${filename}`, "@@ -1 +1,2 @@", " a", "+b"].join("\n");
+    const deleted = [];
+    const removed = await clearStaleNeedsHuman({ repo: "o/r", pr, files, diff, token: "t" }, async (url, { method } = {}) => {
+      if (method === "DELETE") return deleted.push(url);
+      return [{ event: "labeled", label: { name: "needs-human" }, actor: { login: actor } }];
+    });
+    assert.equal(deleted.length, removed ? 1 : 0);
+    assert.equal(pr.labels.some((label) => label.name === "needs-human"), !removed);
+    return removed;
+  };
+  assert.equal(await run("github-actions[bot]"), true);
+  assert.equal(await run("maintainer"), false);
+  assert.equal(await run("github-actions[bot]", "package.json"), false);
+  assert.equal(await run("github-actions[bot]", "README.md", [{ name: "do-not-merge" }]), false);
+});
+
+test("rejected autofix PRs are revised at most twice", async () => {
+  const { decideRevision } = await import("../.github/scripts/pr-review-gate.mjs");
+  const base = { codexReview: { decision: "request_changes" }, policy: { passed: true, stale: false }, merged: false };
+  assert.equal(decideRevision({ ...base, reviewCount: 1 }), "revise");
+  assert.equal(decideRevision({ ...base, reviewCount: 2 }), "revise");
+  assert.equal(decideRevision({ ...base, reviewCount: 3 }), "exhausted");
+  assert.equal(decideRevision({ ...base, codexReview: null, reviewCount: 1 }), "none");
+  assert.equal(decideRevision({ ...base, codexReview: { decision: "approve" }, reviewCount: 1 }), "none");
+  assert.equal(decideRevision({ ...base, policy: { passed: false }, reviewCount: 1 }), "none");
+  assert.equal(decideRevision({ ...base, policy: { passed: true, stale: true }, reviewCount: 1 }), "none");
+});
+
+test("a revision needs the reviewed commit to still be the PR head", async () => {
+  const { loadRevision } = await import("../.github/scripts/issue-gate.mjs");
+  const load = (sha, login = "github-actions[bot]") =>
+    loadRevision({ repo: "o/r", issueNumber: 5, sha, token: "t" }, async (url) => {
+      if (url.includes("/pulls?")) return [{ number: 9, head: { sha: "abc", repo: { full_name: "o/r" } } }];
+      if (url.includes("/comments?")) return [{ user: { login }, body: "<!-- magpie-codex-review:sha=abc -->\nfix it" }];
+      return "diff";
+    });
+  const revision = await load("abc");
+  assert.equal(revision.prNumber, 9);
+  assert.match(revision.review, /fix it/);
+  assert.equal(revision.diff, "diff");
+  assert.equal(await load("moved"), null);
+  assert.equal(await load("abc", "someone"), null);
+});
+
+test("queued issues run oldest first with one per author and a run cap", async () => {
+  const { pickQueuedIssues } = await import("../.github/scripts/issue-gate.mjs");
+  const now = Date.parse("2026-01-10T00:00:00Z");
+  const issue = (number, login, extra = {}) => ({ number, user: { login }, created_at: "2026-01-08T00:00:00Z", labels: [], ...extra });
+  const pick = (issues) => pickQueuedIssues(issues, now).map((item) => item.number);
+  assert.deepEqual(pick([issue(3, "b"), issue(2, "a"), issue(1, "a")]), [1, 3]);
+  assert.deepEqual(pick([issue(1, "a", { created_at: "2026-01-09T12:00:00Z" })]), []);
+  assert.deepEqual(pick([issue(1, "a", { labels: [{ name: "needs-human" }] })]), []);
+  assert.equal(pick(Array.from({ length: 9 }, (_, i) => issue(i + 1, `u${i}`))).length, 5);
+});
+
 test("unparseable Codex output is not quoted in the error", async () => {
   const { extractJsonObject } = await import("../.github/scripts/pr-review-gate.mjs");
   assert.throws(() => extractJsonObject("private-output"), (err) => !err.message.includes("private-output"));
