@@ -16,6 +16,7 @@ import {
   CLOUD_MODELS,
   DevinCloudClient,
   classifyErrorStatus,
+  clearScopedModels,
   getKnownCloudModels,
   readDevinPluginAuth,
   resolveCloudModel,
@@ -68,20 +69,34 @@ async function credentialFromIntegration(ctx, integrationID) {
   }
 }
 
-async function resolveCredential(ctx = pluginContext) {
+export async function resolveCredential(ctx = pluginContext) {
+  const envToken = (process.env.MAGPIE_DEVIN_CLOUD_TOKEN || "").trim();
+  const envOrgId = (process.env.MAGPIE_DEVIN_CLOUD_ORG_ID || "").trim();
+
+  // Never mix an explicit environment token with a stale orgId from local
+  // plugin-auth.json; require paired env credentials when overriding by token.
+  if (envToken) {
+    if (!envOrgId) {
+      const err = new Error(
+        "Devin Cloud: MAGPIE_DEVIN_CLOUD_TOKEN is set without MAGPIE_DEVIN_CLOUD_ORG_ID. Set both environment variables together instead of mixing with a stored sign-in.",
+      );
+      err.httpStatus = 401;
+      throw err;
+    }
+    return { key: envToken, orgId: envOrgId, metadata: { orgId: envOrgId } };
+  }
+
   const file = readDevinPluginAuth();
   const fileMeta = file?.metadata || {};
-  let key = process.env.MAGPIE_DEVIN_CLOUD_TOKEN || "";
-  let orgId = process.env.MAGPIE_DEVIN_CLOUD_ORG_ID || "";
+  let key = "";
+  let orgId = envOrgId;
   let metadata = { ...fileMeta };
 
-  if (!key) {
-    const auth = await credentialFromIntegration(ctx, PROVIDER_ID);
-    if (auth) {
-      key = auth.key;
-      metadata = { ...fileMeta, ...auth.metadata };
-      if (auth.metadata.orgId) orgId = auth.metadata.orgId;
-    }
+  const auth = await credentialFromIntegration(ctx, PROVIDER_ID);
+  if (auth) {
+    key = auth.key;
+    metadata = { ...fileMeta, ...auth.metadata };
+    if (!orgId && auth.metadata.orgId) orgId = auth.metadata.orgId;
   }
 
   if (!key && file) {
@@ -109,6 +124,9 @@ async function resolveCredential(ctx = pluginContext) {
 
 function invalidateClient() {
   try {
+    if (activeClient?._scopeFingerprint) {
+      clearScopedModels(activeClient._scopeFingerprint);
+    }
     activeClient?.close();
   } catch {
     // ignore
@@ -254,7 +272,7 @@ function anthropicFinish(stopReason, hasToolCalls = false) {
   return "end_turn";
 }
 
-function modelInfos(models = getKnownCloudModels()) {
+function modelInfos(models = activeClient ? getKnownCloudModels(activeClient._scopeFingerprint) : CLOUD_MODELS) {
   const allowTools = toolsEnabled();
   return models.map((model) => ({
     id: model.id,
@@ -288,17 +306,18 @@ function modelInfos(models = getKnownCloudModels()) {
 }
 
 function createCloudLanguageModel(modelID) {
-  const spec = resolveCloudModel(modelID);
+  const initialSpec = resolveCloudModel(modelID, activeClient?._scopeFingerprint || "");
 
   return {
     specificationVersion: "v3",
     provider: PROVIDER_ID,
-    modelId: spec.id,
+    modelId: initialSpec.id,
     supportedUrls: {},
 
     async doGenerate(options) {
       const credential = await resolveCredential();
       const client = getClient(credential);
+      const spec = resolveCloudModel(modelID, client._scopeFingerprint);
       const canonical = normalizeAiSdkRequest(options);
       const estInput = estimateCanonicalInputTokens(canonical);
       const exposeThinking = shouldExposeThinking({ api: "aisdk", request: options });
@@ -395,6 +414,7 @@ function createCloudLanguageModel(modelID) {
           try {
             const credential = await resolveCredential();
             const client = getClient(credential);
+            const spec = resolveCloudModel(modelID, client._scopeFingerprint);
             const canonical = normalizeAiSdkRequest(options);
             const estInput = estimateCanonicalInputTokens(canonical);
             const result = await client.chatBridged({
@@ -531,7 +551,7 @@ function classicModelInfo(model) {
   };
 }
 
-function classicModels(models = getKnownCloudModels()) {
+function classicModels(models = CLOUD_MODELS) {
   const out = {};
   for (const model of models) out[model.id] = classicModelInfo(model);
   return out;
@@ -624,13 +644,6 @@ export async function classicFetch(input, init = {}) {
     return jsonResponse({ input_tokens: est });
   }
 
-  let model;
-  try {
-    model = resolveCloudModel(chat?.model);
-  } catch (error) {
-    return errorResponse(400, error.message, isAnthropic);
-  }
-
   let credential;
   let client;
   try {
@@ -638,6 +651,13 @@ export async function classicFetch(input, init = {}) {
     client = getClient(credential);
   } catch (error) {
     return errorResponse(401, error.message, isAnthropic);
+  }
+
+  let model;
+  try {
+    model = resolveCloudModel(chat?.model, client._scopeFingerprint);
+  } catch (error) {
+    return errorResponse(400, error.message, isAnthropic);
   }
 
   const sessionHint = extractSessionHint(

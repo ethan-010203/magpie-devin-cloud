@@ -7,13 +7,17 @@ import test from "node:test";
 import {
   DevinCloudClient,
   classifyErrorStatus,
+  clearScopedModels,
+  getKnownCloudModels,
   isPlainWorkerCandidate,
   readDevinPluginAuth,
   recycleSlotsEnabled,
   resolveAcpLocale,
   resolveCloudModel,
+  reusePlainWorkerEnabled,
+  updateModelsFromConfigOptions,
 } from "../cloud-client.mjs";
-import { classicFetch, shouldExposeThinking } from "../index.mjs";
+import { classicFetch, resolveCredential, shouldExposeThinking } from "../index.mjs";
 import {
   detectNativeMcpCapabilities,
   isSupportedNativeMcpMode,
@@ -239,45 +243,63 @@ test("hash-based lastAssistant summary matches without storing plaintext", () =>
   );
 });
 
-test("isPlainWorkerCandidate routes only short 0-tool single-turn text prompts", () => {
-  assert.equal(
-    isPlainWorkerCandidate(
-      { system: "Generate a short title.", messages: [{ role: "user", text: "Hello", images: [] }] },
+test("isPlainWorkerCandidate is opt-in by default and routes only short 0-tool single-turn text prompts when enabled", () => {
+  const prev = process.env.MAGPIE_DEVIN_CLOUD_REUSE_PLAIN_WORKER;
+  try {
+    delete process.env.MAGPIE_DEVIN_CLOUD_REUSE_PLAIN_WORKER;
+    assert.equal(reusePlainWorkerEnabled(), false);
+    assert.equal(
+      isPlainWorkerCandidate(
+        { system: "Generate a short title.", messages: [{ role: "user", text: "Hello", images: [] }] },
+        false,
+      ),
       false,
-    ),
-    true,
-  );
-  // Has tools -> false
-  assert.equal(
-    isPlainWorkerCandidate(
-      { system: "", messages: [{ role: "user", text: "Hello", images: [] }] },
+    );
+
+    process.env.MAGPIE_DEVIN_CLOUD_REUSE_PLAIN_WORKER = "1";
+    assert.equal(reusePlainWorkerEnabled(), true);
+    assert.equal(
+      isPlainWorkerCandidate(
+        { system: "Generate a short title.", messages: [{ role: "user", text: "Hello", images: [] }] },
+        false,
+      ),
       true,
-    ),
-    false,
-  );
-  // Multi-turn -> false
-  assert.equal(
-    isPlainWorkerCandidate(
-      {
-        system: "",
-        messages: [
-          { role: "user", text: "Hi", images: [] },
-          { role: "assistant", text: "Hey", toolCalls: [] },
-          { role: "user", text: "Follow-up", images: [] },
-        ],
-      },
+    );
+    // Has tools -> false
+    assert.equal(
+      isPlainWorkerCandidate(
+        { system: "", messages: [{ role: "user", text: "Hello", images: [] }] },
+        true,
+      ),
       false,
-    ),
-    false,
-  );
-  // Has image -> false
-  assert.equal(
-    isPlainWorkerCandidate(
-      { system: "", messages: [{ role: "user", text: "Look", images: [{ mimeType: "image/png", data: "AA==" }] }] },
+    );
+    // Multi-turn -> false
+    assert.equal(
+      isPlainWorkerCandidate(
+        {
+          system: "",
+          messages: [
+            { role: "user", text: "Hi", images: [] },
+            { role: "assistant", text: "Hey", toolCalls: [] },
+            { role: "user", text: "Follow-up", images: [] },
+          ],
+        },
+        false,
+      ),
       false,
-    ),
-    false,
-  );
+    );
+    // Has image -> false
+    assert.equal(
+      isPlainWorkerCandidate(
+        { system: "", messages: [{ role: "user", text: "Look", images: [{ mimeType: "image/png", data: "AA==" }] }] },
+        false,
+      ),
+      false,
+    );
+  } finally {
+    if (prev === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_REUSE_PLAIN_WORKER;
+    else process.env.MAGPIE_DEVIN_CLOUD_REUSE_PLAIN_WORKER = prev;
+  }
 });
 
 test("DevinCloudClient persists sessions cleanly without secrets/plaintext and survives _onClose", () => {
@@ -533,48 +555,60 @@ test("classicFetch handles /v1/messages/count_tokens locally and rejects unknown
   assert.equal(badJson.status, 400);
 });
 
-test("DevinCloudClient reuses plain-worker session across concurrent 0-tool short requests", async () => {
+test("DevinCloudClient reuses plain-worker session (opt-in) scoped by sessionHint and systemHash", async () => {
+  const prev = process.env.MAGPIE_DEVIN_CLOUD_REUSE_PLAIN_WORKER;
+  process.env.MAGPIE_DEVIN_CLOUD_REUSE_PLAIN_WORKER = "1";
   const client = new DevinCloudClient({
     token: "dummy",
     orgId: "org-dummy",
     sessionStorePath: null,
   });
-  let createCalls = 0;
-  client.connect = async () => {};
-  client.createSession = async () => {
-    createCalls += 1;
-    await new Promise((r) => setTimeout(r, 15));
-    return {
-      sessionId: `pw_${createCalls}`,
-      configOptions: [{ configId: "devin_version", options: [{ value: "devin-opus-5-6-fast" }] }],
+  try {
+    let createCalls = 0;
+    client.connect = async () => {};
+    client.createSession = async () => {
+      createCalls += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      return {
+        sessionId: `pw_${createCalls}`,
+        configOptions: [{ configId: "devin_version", options: [{ value: "devin-opus-5-6-fast" }] }],
+      };
     };
-  };
-  client.setSessionModel = async () => {};
-  client.archiveSession = async () => {};
-  let callNum = 0;
-  client._sendChunkedPrompt = async ({ promptText, onText }) => {
-    callNum += 1;
-    const reply = callNum === 1 ? "Title One" : `Title Two (${promptText.includes("NEW INDEPENDENT REQUEST") ? "isolated" : "raw"})`;
-    onText?.(reply);
-    return { text: reply, thought: "", stopReason: "end_turn", messageIds: new Set([`pw_m${callNum}`]) };
-  };
+    client.setSessionModel = async () => {};
+    client.archiveSession = async () => {};
+    let callNum = 0;
+    client._sendChunkedPrompt = async ({ promptText, onText }) => {
+      callNum += 1;
+      const reply = callNum === 1 ? "Title One" : `Title Two (${promptText.includes("NEW INDEPENDENT REQUEST") ? "isolated" : "raw"})`;
+      onText?.(reply);
+      return { text: reply, thought: "", stopReason: "end_turn", messageIds: new Set([`pw_m${callNum}`]) };
+    };
 
-  const spec = resolveCloudModel("claude-opus-5.6-fast");
-  const reqA = { system: "Make a title", messages: [{ role: "user", text: "Hello A", images: [] }], tools: [], toolChoice: { mode: "auto", name: null }, sessionHint: "" };
-  const reqB = { system: "Make a title", messages: [{ role: "user", text: "Hello B", images: [] }], tools: [], toolChoice: { mode: "auto", name: null }, sessionHint: "" };
+    const spec = resolveCloudModel("claude-opus-5.6-fast");
+    const reqA = { system: "Make a title", messages: [{ role: "user", text: "Hello A", images: [] }], tools: [], toolChoice: { mode: "auto", name: null }, sessionHint: "same-conv" };
+    const reqB = { system: "Make a title", messages: [{ role: "user", text: "Hello B", images: [] }], tools: [], toolChoice: { mode: "auto", name: null }, sessionHint: "same-conv" };
+    const reqOtherConv = { system: "Make a title", messages: [{ role: "user", text: "Hello C", images: [] }], tools: [], toolChoice: { mode: "auto", name: null }, sessionHint: "other-conv" };
 
-  const [r1, r2] = await Promise.all([
-    client.chatBridged({ model: spec, canonical: reqA }),
-    client.chatBridged({ model: spec, canonical: reqB }),
-  ]);
+    const [r1, r2] = await Promise.all([
+      client.chatBridged({ model: spec, canonical: reqA }),
+      client.chatBridged({ model: spec, canonical: reqB }),
+    ]);
+    const r3 = await client.chatBridged({ model: spec, canonical: reqOtherConv });
 
-  assert.equal(createCalls, 1);
-  assert.equal(r1.sessionId, "pw_1");
-  assert.equal(r2.sessionId, "pw_1");
-  assert.equal(r1.reusedSession, false);
-  assert.equal(r2.reusedSession, true);
-  assert.equal(r2.text, "Title Two (isolated)");
-  client.close();
+    assert.equal(createCalls, 2);
+    assert.equal(r1.sessionId, "pw_1");
+    assert.equal(r2.sessionId, "pw_1");
+    assert.equal(r1.reusedSession, false);
+    assert.equal(r2.reusedSession, true);
+    assert.equal(r2.text, "Title Two (isolated)");
+    // Different sessionHint gets its own isolated session even with opt-in plain-worker!
+    assert.equal(r3.sessionId, "pw_2");
+    assert.equal(r3.reusedSession, false);
+  } finally {
+    client.close();
+    if (prev === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_REUSE_PLAIN_WORKER;
+    else process.env.MAGPIE_DEVIN_CLOUD_REUSE_PLAIN_WORKER = prev;
+  }
 });
 
 test("DevinCloudClient reuses plain 0-tool sessions by append-only prefix hash (stateless classifier)", async () => {
@@ -1567,5 +1601,405 @@ test("v0.8.0: thinking exposure respects auto/always/off, trace omits previews b
     if (prevTraceContent === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_TRACE_CONTENT;
     else process.env.MAGPIE_DEVIN_CLOUD_TRACE_CONTENT = prevTraceContent;
     fs.rmSync(tmpTraceDir, { recursive: true, force: true });
+  }
+});
+
+test("v0.8.1 (#3): cancelling _rpcWithHandle settles its promise with AbortError instead of hanging", async () => {
+  const client = new DevinCloudClient({
+    token: "dummy",
+    orgId: "org-cancel-rpc",
+    sessionStorePath: null,
+  });
+  try {
+    client.ws = { readyState: 1, send() {} };
+    const handle = client._rpcWithHandle("session/prompt", { sessionId: "s1" }, 0);
+    assert.equal(client.pending.size, 1);
+    handle.cancel();
+    assert.equal(client.pending.size, 0);
+
+    const outcome = await Promise.race([
+      handle.promise.then(
+        () => "resolved",
+        (err) => `rejected:${err.name}`,
+      ),
+      new Promise((resolve) => setTimeout(() => resolve("still-pending"), 50)),
+    ]);
+    assert.equal(outcome, "rejected:AbortError");
+  } finally {
+    client.close();
+  }
+});
+
+test("v0.8.1 (#6): MAGPIE_DEVIN_CLOUD_TOKEN without MAGPIE_DEVIN_CLOUD_ORG_ID never mixes with stored plugin-auth orgId", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-dc-envpair-"));
+  const authFile = path.join(tmpDir, "plugin-auth.json");
+  const prevAuth = process.env.MAGPIE_DEVIN_CLOUD_AUTH_FILE;
+  const prevToken = process.env.MAGPIE_DEVIN_CLOUD_TOKEN;
+  const prevOrg = process.env.MAGPIE_DEVIN_CLOUD_ORG_ID;
+  try {
+    fs.writeFileSync(
+      authFile,
+      JSON.stringify({
+        "devin-cloud": { key: "stored_tok", metadata: { orgId: "stored_org_B" } },
+      }),
+    );
+    process.env.MAGPIE_DEVIN_CLOUD_AUTH_FILE = authFile;
+    process.env.MAGPIE_DEVIN_CLOUD_TOKEN = "env_tok_A";
+    delete process.env.MAGPIE_DEVIN_CLOUD_ORG_ID;
+
+    await assert.rejects(
+      () => resolveCredential(null),
+      (err) => err.httpStatus === 401 && /MAGPIE_DEVIN_CLOUD_TOKEN is set without MAGPIE_DEVIN_CLOUD_ORG_ID/.test(err.message),
+    );
+
+    process.env.MAGPIE_DEVIN_CLOUD_ORG_ID = "env_org_A";
+    const paired = await resolveCredential(null);
+    assert.equal(paired.key, "env_tok_A");
+    assert.equal(paired.orgId, "env_org_A");
+  } finally {
+    if (prevAuth === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_AUTH_FILE;
+    else process.env.MAGPIE_DEVIN_CLOUD_AUTH_FILE = prevAuth;
+    if (prevToken === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_TOKEN;
+    else process.env.MAGPIE_DEVIN_CLOUD_TOKEN = prevToken;
+    if (prevOrg === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_ORG_ID;
+    else process.env.MAGPIE_DEVIN_CLOUD_ORG_ID = prevOrg;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v0.8.1 (#8): dynamic model catalogs are strictly isolated per account+endpoint scope", () => {
+  clearScopedModels();
+  const cA = new DevinCloudClient({ token: "tok_A", orgId: "org_A", sessionStorePath: null });
+  const cB = new DevinCloudClient({ token: "tok_B", orgId: "org_B", sessionStorePath: null });
+  try {
+    updateModelsFromConfigOptions(
+      [
+        {
+          configId: "devin_version",
+          options: [{ value: "devin-enterprise-secret-x", name: "Enterprise Secret X" }],
+        },
+      ],
+      cA._scopeFingerprint,
+    );
+
+    const modelsA = getKnownCloudModels(cA._scopeFingerprint);
+    const modelsB = getKnownCloudModels(cB._scopeFingerprint);
+    assert.equal(modelsA.some((m) => m.id === "enterprise-secret-x"), true);
+    assert.equal(modelsB.some((m) => m.id === "enterprise-secret-x"), false);
+
+    // Scope A resolves its custom model; Scope B must NOT resolve Scope A's model
+    assert.equal(resolveCloudModel("enterprise-secret-x", cA._scopeFingerprint).value, "devin-enterprise-secret-x");
+    assert.throws(() => resolveCloudModel("enterprise-secret-x", cB._scopeFingerprint));
+
+    // Clearing Scope A drops it cleanly
+    clearScopedModels(cA._scopeFingerprint);
+    assert.equal(getKnownCloudModels(cA._scopeFingerprint).some((m) => m.id === "enterprise-secret-x"), false);
+  } finally {
+    cA.close();
+    cB.close();
+    clearScopedModels();
+  }
+});
+
+test("v0.8.1 (#2): native MCP sessions re-register local tools after WebSocket reconnect and reuse", async () => {
+  const client = new DevinCloudClient({
+    token: "dummy",
+    orgId: "org-mcp-reconn",
+    sessionStorePath: null,
+  });
+  try {
+    client.nativeMcpCapabilities = Object.freeze({ acp: true, http: false, stdio: false });
+    client.connect = async () => {};
+    client.createSession = async () => ({
+      sessionId: "mcp_sess_1",
+      configOptions: [{ configId: "devin_version", options: [{ value: "devin-opus-5-6-fast" }] }],
+    });
+    client.setSessionModel = async () => {};
+    client.archiveSession = async () => {};
+
+    let turnNum = 0;
+    client._sendChunkedPrompt = async ({ onText }) => {
+      turnNum += 1;
+      const reply = `Reply ${turnNum}`;
+      onText?.(reply);
+      return { text: reply, thought: "", stopReason: "end_turn", messageIds: new Set([`m${turnNum}`]) };
+    };
+
+    const tools = [{ name: "ReadLocal", description: "Read local file", parameters: { type: "object", properties: {} } }];
+    const spec = resolveCloudModel("claude-opus-5.6-fast");
+
+    // Turn 1 registers tools
+    await client.chatBridged({
+      model: spec,
+      canonical: {
+        system: "Sys",
+        messages: [{ role: "user", text: "Turn 1", images: [] }],
+        tools,
+        toolChoice: { mode: "auto", name: null },
+        sessionHint: "mcp-conv-1",
+      },
+    });
+    assert.equal(client.nativeSessionTools.get("mcp_sess_1")?.[0]?.name, "ReadLocal");
+
+    // Simulate WebSocket drop which clears nativeSessionTools
+    const fakeWs = { readyState: 1, close() {} };
+    client.ws = fakeWs;
+    client._onClose(fakeWs, { code: 1011, reason: "drop" });
+    assert.equal(client.nativeSessionTools.size, 0);
+
+    // Turn 2 reuses mcp_sess_1 and MUST re-register tools for tools/list & tools/call!
+    const r2 = await client.chatBridged({
+      model: spec,
+      canonical: {
+        system: "Sys",
+        messages: [
+          { role: "user", text: "Turn 1", images: [] },
+          { role: "assistant", text: "Reply 1", toolCalls: [] },
+          { role: "user", text: "Turn 2", images: [] },
+        ],
+        tools,
+        toolChoice: { mode: "auto", name: null },
+        sessionHint: "mcp-conv-1",
+      },
+    });
+    assert.equal(r2.reusedSession, true);
+    assert.equal(client.nativeSessionTools.get("mcp_sess_1")?.[0]?.name, "ReadLocal");
+
+    // Verify mcp/message tools/list actually returns the re-registered tool!
+    const sentResponses = [];
+    client.ws = { readyState: 1, send(raw) { sentResponses.push(JSON.parse(raw)); } };
+    await client._handleMcpMessage({
+      id: 42,
+      method: "mcp/message",
+      params: { method: "tools/list", sessionId: "mcp_sess_1" },
+    });
+    assert.equal(sentResponses[0]?.result?.result?.tools?.[0]?.name, "ReadLocal");
+  } finally {
+    client.close();
+  }
+});
+
+test("v0.8.1 (#4): disconnect-retry queues orphaned session and flushes sleep+archive after reconnect", async () => {
+  const client = new DevinCloudClient({
+    token: "dummy",
+    orgId: "org-orphan-queue",
+    sessionStorePath: null,
+  });
+  try {
+    let createCalls = 0;
+    let sendCalls = 0;
+    const sleptIds = [];
+    const archivedBatches = [];
+
+    client.ws = { readyState: 1, close() {} };
+    client.connect = async () => {
+      client.ws = { readyState: 1, close() {} };
+      await client._flushStalePersistedSessions();
+    };
+    client.createSession = async () => {
+      createCalls += 1;
+      const sid = `sess_orphan_${createCalls}`;
+      client.ownedSessionIds.add(sid);
+      return {
+        sessionId: sid,
+        configOptions: [{ configId: "devin_version", options: [{ value: "devin-opus-5-6-fast" }] }],
+      };
+    };
+    client.setSessionModel = async () => {};
+    client.sleepSession = async (sid) => {
+      sleptIds.push(sid);
+      return {};
+    };
+    client._rpc = async (method, params) => {
+      if (method === "_cognition.ai/sessions/bulkArchive") {
+        archivedBatches.push(params.session_ids);
+        return {};
+      }
+      return {};
+    };
+    client._sendChunkedPrompt = async ({ onText }) => {
+      sendCalls += 1;
+      if (sendCalls === 1) {
+        // Simulate WebSocket already closed when attempt 1 fails pre-first-byte
+        client.ws = null;
+        const err = new Error("Devin Cloud WebSocket closed (code 1011)");
+        err._transport = true;
+        throw err;
+      }
+      onText?.("RETRY_OK");
+      return { text: "RETRY_OK", thought: "", stopReason: "end_turn", messageIds: new Set(["m2"]) };
+    };
+
+    const res = await client.chatBridged({
+      model: resolveCloudModel("claude-opus-5.6-fast"),
+      canonical: {
+        system: "Sys",
+        messages: [{ role: "user", text: "Hi", images: [] }],
+        tools: [],
+        toolChoice: { mode: "auto", name: null },
+        sessionHint: "orphan-test",
+      },
+    });
+    assert.equal(res.text, "RETRY_OK");
+    assert.equal(createCalls, 2);
+    // Attempt 1's orphaned session MUST have been queued while WS was closed and
+    // then slept + bulk-archived on reconnect before creating Attempt 2!
+    assert.deepEqual(sleptIds, ["sess_orphan_1"]);
+    assert.deepEqual(archivedBatches, [["sess_orphan_1"]]);
+    assert.equal(client._staleSessionIdsToArchive.length, 0);
+  } finally {
+    client.close();
+  }
+});
+
+test("v0.8.1 (#1): mid-stream WebSocket disconnect recovers via session/resume with prefix deduplication", async () => {
+  const client = new DevinCloudClient({
+    token: "dummy",
+    orgId: "org-midstream",
+    sessionStorePath: null,
+  });
+  try {
+    const emittedChunks = [];
+    let resumeCalled = 0;
+
+    // Socket 1 emits initial chunks then abruptly drops mid-stream
+    const ws1 = {
+      readyState: 1,
+      send(raw) {
+        const msg = JSON.parse(raw);
+        if (msg.method === "session/prompt") {
+          queueMicrotask(() => {
+            client._onMessage(ws1, {
+              data: JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }),
+            });
+            client._onMessage(ws1, {
+              data: JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                  sessionId: "sess_mid_1",
+                  update: { sessionUpdate: "state_update", state: "running" },
+                },
+              }),
+            });
+            client._onMessage(ws1, {
+              data: JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                  sessionId: "sess_mid_1",
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    messageId: "ev_1",
+                    content: { type: "text", text: "Hello " },
+                  },
+                },
+              }),
+            });
+            client._onMessage(ws1, {
+              data: JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                  sessionId: "sess_mid_1",
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    messageId: "ev_1",
+                    content: { type: "text", text: "world, " },
+                  },
+                },
+              }),
+            });
+            // Abruptly disconnect mid-stream!
+            client._onClose(ws1, { code: 1011, reason: "keepalive timeout" });
+          });
+        }
+      },
+      close() {},
+    };
+
+    // Socket 2 accepts session/resume and emits finalized agent_message + idle
+    const ws2 = {
+      readyState: 1,
+      send(raw) {
+        const msg = JSON.parse(raw);
+        if (msg.method === "session/resume") {
+          resumeCalled += 1;
+          queueMicrotask(() => {
+            client._onMessage(ws2, {
+              data: JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { _meta: { "cognition.ai/statusEnum": "working" } },
+              }),
+            });
+            client._onMessage(ws2, {
+              data: JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                  sessionId: "sess_mid_1",
+                  update: {
+                    sessionUpdate: "state_update",
+                    state: "running",
+                  },
+                },
+              }),
+            });
+            client._onMessage(ws2, {
+              data: JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                  sessionId: "sess_mid_1",
+                  update: {
+                    sessionUpdate: "agent_message",
+                    _meta: { "cognition.ai/eventId": "ev_1" },
+                    content: [{ type: "text", text: "Hello world, recovered seamlessly!" }],
+                  },
+                },
+              }),
+            });
+            client._onMessage(ws2, {
+              data: JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                  sessionId: "sess_mid_1",
+                  update: {
+                    sessionUpdate: "state_update",
+                    state: "idle",
+                    stopReason: "end_turn",
+                  },
+                },
+              }),
+            });
+          });
+        }
+      },
+      close() {},
+    };
+
+    client.ws = ws1;
+    client.initialized = true;
+    client.connect = async () => {
+      client.ws = ws2;
+      client.initialized = true;
+    };
+
+    const res = await client._promptOnSession({
+      sessionId: "sess_mid_1",
+      promptText: "Write something long",
+      onText: (d) => emittedChunks.push(d),
+      timeoutMs: 5000,
+    });
+
+    assert.equal(resumeCalled, 1);
+    assert.equal(res.text, "Hello world, recovered seamlessly!");
+    // Streamed deltas MUST have zero duplicated prefix!
+    assert.equal(emittedChunks.join(""), "Hello world, recovered seamlessly!");
+    assert.deepEqual(emittedChunks, ["Hello ", "world, ", "recovered seamlessly!"]);
+  } finally {
+    client.close();
   }
 });
