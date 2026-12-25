@@ -175,6 +175,7 @@ jobs:
           CODEX_MODEL: ${{ vars.CODEX_MODEL || 'gpt-6.2-sol' }}
           ISSUE_CONTEXT_DIR: codex-issue-input
           CODEX_ISSUE_OUT_DIR: /tmp/codex-issue-out
+          CODEX_JOB_RESULT: ${{ needs.codex-triage-and-fix.result }}
           PR_CONTEXT_DIR: codex-pr-input
         run: node .github/scripts/issue-gate.mjs apply
 

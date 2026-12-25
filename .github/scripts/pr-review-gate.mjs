@@ -201,6 +201,20 @@ function formatReviewComment({ headSha, marker = `${REVIEW_MARKER_PREFIX}${headS
   return lines.join("\n").trim();
 }
 
+// Comments are listed oldest first, so a marker can be on any page. Only the
+// workflow's own comments count: anyone else could forge a marker to skip a run.
+export async function fetchBotCommentBodies(repo, number, token, request = githubApi) {
+  const bodies = [];
+  for (let page = 1; ; page += 1) {
+    const batch = await request(`/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`, { token });
+    if (!Array.isArray(batch)) throw new Error(`Unexpected comments response for #${number}`);
+    for (const comment of batch) {
+      if (comment?.user?.login === "github-actions[bot]") bodies.push(String(comment.body || ""));
+    }
+    if (batch.length < 100) return bodies;
+  }
+}
+
 async function resolveTargetPr(repo, token) {
   const explicitPr = Number(process.env.PR_NUMBER || 0);
   if (explicitPr > 0) {
@@ -325,9 +339,9 @@ async function runPrepare() {
   }
 
   // Deduplicate comments/reviews per commit SHA
-  const comments = await githubApi(`/repos/${repo}/issues/${pr.number}/comments?per_page=50`, { token });
+  const comments = await fetchBotCommentBodies(repo, pr.number, token);
   const marker = `${REVIEW_MARKER_PREFIX}${headSha} -->`;
-  if (Array.isArray(comments) && comments.some((c) => typeof c?.body === "string" && c.body.includes(marker))) {
+  if (comments.some((body) => body.includes(marker))) {
     console.log(`PR #${pr.number} @ ${headSha} already reviewed; skipping.`);
     writeGithubOutput("should_review", "false");
     return;
@@ -342,7 +356,7 @@ async function runPrepare() {
   if (ciConclusion !== "success") {
     // Separate marker: a CI failure must not block review once CI later passes.
     const ciMarker = `${CI_MARKER_PREFIX}${headSha}:${ciConclusion} -->`;
-    if (Array.isArray(comments) && comments.some((c) => typeof c?.body === "string" && c.body.includes(ciMarker))) {
+    if (comments.some((body) => body.includes(ciMarker))) {
       writeGithubOutput("should_review", "false");
       return;
     }

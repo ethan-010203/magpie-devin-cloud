@@ -12,7 +12,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { evaluatePrPolicy, parseUnifiedDiff } from "./pr-policy-gate.mjs";
-import { extractJsonObject } from "./pr-review-gate.mjs";
+import { extractJsonObject, fetchBotCommentBodies } from "./pr-review-gate.mjs";
 
 const ISSUE_MARKER_PREFIX = "<!-- magpie-codex-issue:num=";
 const SKIP_LABELS = new Set(["needs-human", "wontfix", "no-autofix", "duplicate", "invalid"]);
@@ -154,9 +154,9 @@ async function runPrepare() {
     return;
   }
 
-  const comments = await githubApi(`/repos/${repo}/issues/${issueNumber}/comments?per_page=50`, { token });
+  const comments = await fetchBotCommentBodies(repo, issueNumber, token);
   const marker = `${ISSUE_MARKER_PREFIX}${issueNumber} -->`;
-  if (Array.isArray(comments) && comments.some((c) => typeof c?.body === "string" && c.body.includes(marker))) {
+  if (comments.some((body) => body.includes(marker))) {
     console.log(`Issue #${issueNumber} already triaged; skipping duplicate run.`);
     writeGithubOutput("should_process", "false");
     return;
@@ -199,7 +199,42 @@ async function runPrepare() {
   writeGithubOutput("issue_number", String(issue.number));
 }
 
-async function runApply() {
+function loadTriageResult(resultPath) {
+  const jobResult = String(process.env.CODEX_JOB_RESULT || "success").trim();
+  if (jobResult !== "success") throw new Error(`Codex job result: ${jobResult}`);
+  if (!fs.existsSync(resultPath)) throw new Error("Codex produced no triage result");
+  const parsed = extractJsonObject(fs.readFileSync(resultPath, "utf8"));
+  if (!parsed) throw new Error("Codex triage result is not valid JSON");
+  return normalizeIssueTriageResult(parsed);
+}
+
+// Leaves out the dedup marker so a maintainer can retry; needs-human blocks reruns until then.
+async function reportTriageFailure({ repo, issueNumber, model, token, error }) {
+  const reason = String(error?.message || error).replace(/[`\r\n]+/g, " ").slice(0, 200);
+  const server = process.env.GITHUB_SERVER_URL || "https://github.com";
+  const runId = process.env.GITHUB_RUN_ID;
+  await githubApi(`/repos/${repo}/issues/${issueNumber}/labels`, {
+    method: "POST",
+    body: { labels: ["needs-human"] },
+    token,
+  }).catch((err) => console.warn("[issue-gate] Adding needs-human failed:", err?.message || err));
+  await githubApi(`/repos/${repo}/issues/${issueNumber}/comments`, {
+    method: "POST",
+    body: {
+      body: [
+        `## 🤖 Codex Issue 自动分诊（\`${model}\`）— ❌ 执行失败`,
+        "",
+        `自动分析没有完成，已转交人工处理。原因：\`${reason}\``,
+        ...(runId ? ["", `[查看运行记录](${server}/${repo}/actions/runs/${runId})`] : []),
+        "",
+        "维护者如需重试：先移除 `needs-human` 标签，再重新添加 `codex-autofix` 标签。",
+      ].join("\n"),
+    },
+    token,
+  });
+}
+
+export async function runApply() {
   const token = requiredEnv("GITHUB_TOKEN");
   const repo = requiredEnv("GITHUB_REPOSITORY");
   const model = String(process.env.CODEX_MODEL || "gpt-6.2-sol").trim();
@@ -214,10 +249,14 @@ async function runApply() {
   const resultPath = path.join(codexOutDir, "result.json");
   const patchPath = path.join(codexOutDir, "fix.patch");
 
-  if (!fs.existsSync(resultPath)) {
-    throw new Error(`Codex issue triage output missing at ${resultPath}`);
+  let triage;
+  try {
+    triage = loadTriageResult(resultPath);
+  } catch (error) {
+    writeGithubOutput("created_pr", "false");
+    await reportTriageFailure({ repo, issueNumber, model, token, error });
+    return;
   }
-  const triage = normalizeIssueTriageResult(extractJsonObject(fs.readFileSync(resultPath, "utf8")));
   const patchText = fs.existsSync(patchPath) ? fs.readFileSync(patchPath, "utf8") : "";
 
   // Case 1: Codex proposed a concrete code/doc fix patch
