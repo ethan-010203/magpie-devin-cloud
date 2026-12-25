@@ -304,14 +304,15 @@ export function isPlainWorkerCandidate(
   return totalBytes <= PLAIN_WORKER_MAX_BYTES;
 }
 
-export function sessionStoreScopeFingerprint(orgId, token = "", url = ACP_URL) {
+export function sessionStoreScopeFingerprint(orgId, token = "", url = ACP_URL, cwd = "/") {
   const tokenHash = sha256(String(token || ""));
+  const normalizedCwd = resolveSessionCwd(cwd);
   return sha256(
-    `${String(orgId || "default")}\u0000${tokenHash}\u0000${String(url || ACP_URL)}`,
+    `${String(orgId || "default")}\u0000${tokenHash}\u0000${String(url || ACP_URL)}\u0000${normalizedCwd}`,
   ).slice(0, 16);
 }
 
-function defaultSessionStorePath(orgId, token = "", url = ACP_URL) {
+function defaultSessionStorePath(orgId, token = "", url = ACP_URL, cwd = "/") {
   if (process.env.MAGPIE_DEVIN_CLOUD_SESSION_FILE) {
     return process.env.MAGPIE_DEVIN_CLOUD_SESSION_FILE;
   }
@@ -319,7 +320,7 @@ function defaultSessionStorePath(orgId, token = "", url = ACP_URL) {
     process.env.MAGPIE_CACHE_DIR ||
     process.env.XDG_CACHE_HOME ||
     path.join(os.homedir(), ".cache");
-  const scopeKey = sessionStoreScopeFingerprint(orgId, token, url);
+  const scopeKey = sessionStoreScopeFingerprint(orgId, token, url, cwd);
   return path.join(cacheRoot, "magpie", `devin-cloud-sessions-${scopeKey}.json`);
 }
 
@@ -618,7 +619,7 @@ export class DevinCloudClient {
     this.serverCapabilities = null;
     this.nativeMcpCapabilities = Object.freeze({ acp: false, http: false, stdio: false });
     this.nativeMcpServerId = nativeMcpServerId(orgId);
-    this._scopeFingerprint = sessionStoreScopeFingerprint(orgId, token, url);
+    this._scopeFingerprint = sessionStoreScopeFingerprint(orgId, token, url, this.cwd);
     this.ownedSessionIds = new Set();
     this.sessionStorePath =
       sessionStorePath === null || sessionStorePath === false
@@ -626,7 +627,7 @@ export class DevinCloudClient {
         : typeof sessionStorePath === "string"
           ? sessionStorePath
           : persistSessionsEnabled()
-            ? defaultSessionStorePath(orgId, token, url)
+            ? defaultSessionStorePath(orgId, token, url, this.cwd)
             : null;
     this._loadPersistedSessions();
   }

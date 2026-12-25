@@ -868,6 +868,7 @@ test("v0.7.0 fixed-slot recycling (opt-in) reuses evicted slots across models an
     const client2 = new DevinCloudClient({
       token: "dummy",
       orgId: "org-recycle",
+      cwd: "/workspace/recycle-one",
       sessionStorePath: storePath,
     });
     assert.equal(client2.recycledSlots.length, 1);
@@ -1312,6 +1313,37 @@ test("v0.8.0: persisted session cache isolates accounts by token and endpoint", 
     else process.env.MAGPIE_CACHE_DIR = prevCacheDir;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("v0.8.0: persisted session cache isolates workspaces by cwd", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-dc-cwd-iso-"));
+  const sharedPath = path.join(tmpDir, "shared-sessions.json");
+  const first = new DevinCloudClient({
+    token: "tok_same",
+    orgId: "org_same",
+    cwd: "/workspace/first",
+    sessionStorePath: sharedPath,
+  });
+  first.sessions.set("pool:first", {
+    sessionId: "first_session",
+    poolKey: "pool:first",
+    cwd: "/workspace/first",
+    modelValue: "devin-auto",
+    declaredTools: new Map(),
+    seenMessageIds: new Set(),
+    lastUsedAt: Date.now(),
+  });
+  first.close();
+
+  const second = new DevinCloudClient({
+    token: "tok_same",
+    orgId: "org_same",
+    cwd: "/workspace/second",
+    sessionStorePath: sharedPath,
+  });
+  assert.equal(second.sessions.size, 0);
+  second.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
 test("v0.8.0: readDevinPluginAuth ignores legacy 'devin' provider and reads only 'devin-cloud'", () => {
