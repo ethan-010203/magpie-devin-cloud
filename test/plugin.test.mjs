@@ -17,7 +17,13 @@ import {
   reusePlainWorkerEnabled,
   updateModelsFromConfigOptions,
 } from "../cloud-client.mjs";
-import { classicFetch, resolveCredential, shouldExposeThinking } from "../index.mjs";
+import { fetchDevinUsage } from "../devin-oauth.mjs";
+import pluginDefault, {
+  classicFetch,
+  invalidateClient,
+  resolveCredential,
+  shouldExposeThinking,
+} from "../index.mjs";
 import {
   detectNativeMcpCapabilities,
   isSupportedNativeMcpMode,
@@ -3270,5 +3276,237 @@ test("_archiveOrQueueSession drops permanent Access denied errors without re-que
     assert.deepEqual(client._staleSessionIdsToArchive, ["sess_temp"]);
   } finally {
     client.close({ archive: false });
+  }
+});
+
+test("multi-account classicPlugin loader/fetch/models isolate per-account getAuth and pool clients without thrashing", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-dc-multi-"));
+  const authFile = path.join(tmpDir, "plugin-auth.json");
+  const prevAuth = process.env.MAGPIE_DEVIN_CLOUD_AUTH_FILE;
+  const prevToken = process.env.MAGPIE_DEVIN_CLOUD_TOKEN;
+  const prevOrg = process.env.MAGPIE_DEVIN_CLOUD_ORG_ID;
+  const origChatBridged = DevinCloudClient.prototype.chatBridged;
+  const origListModels = DevinCloudClient.prototype.listModels;
+  const origClose = DevinCloudClient.prototype.close;
+
+  const account1 = {
+    type: "api",
+    key: "tok_account_one",
+    metadata: { orgId: "org_account_one", email: "old@example.com · old-org" },
+  };
+  let account2 = {
+    type: "api",
+    key: "tok_account_two",
+    metadata: { orgId: "org_account_two", email: "new@example.com · new-org" },
+  };
+
+  try {
+    delete process.env.MAGPIE_DEVIN_CLOUD_TOKEN;
+    delete process.env.MAGPIE_DEVIN_CLOUD_ORG_ID;
+    fs.writeFileSync(
+      authFile,
+      JSON.stringify({
+        "devin-cloud": account1,
+        "devin-cloud#slot2": account2,
+      }),
+    );
+    process.env.MAGPIE_DEVIN_CLOUD_AUTH_FILE = authFile;
+    invalidateClient();
+
+    const seenClients = [];
+    const closedOrgs = [];
+    DevinCloudClient.prototype.close = function (...args) {
+      closedOrgs.push(this.orgId);
+      return origClose.apply(this, args);
+    };
+    DevinCloudClient.prototype.chatBridged = async function () {
+      seenClients.push({ token: this.token, orgId: this.orgId, instance: this });
+      return {
+        text: `reply from ${this.orgId}`,
+        thought: "",
+        toolCalls: [],
+        stopReason: "end_turn",
+        sessionId: `sess_${this.orgId}`,
+        reusedSession: false,
+      };
+    };
+    const modelListOrgs = [];
+    DevinCloudClient.prototype.listModels = async function () {
+      modelListOrgs.push({ token: this.token, orgId: this.orgId });
+      return [
+        { id: "claude-opus-5.6-fast", value: "devin-opus-5-6-fast", name: "Claude Opus 5.6 Fast", provider: "anthropic" },
+      ];
+    };
+
+    const classic = await pluginDefault.server();
+    const loader1 = await classic.auth.loader(async () => account1);
+    const loader2 = await classic.auth.loader(async () => account2);
+    assert.equal(loader1.apiKey, "tok_account_one");
+    assert.equal(loader2.apiKey, "tok_account_two");
+
+    // Account #2 fetch must strictly hit tok_account_two / org_account_two, NEVER account #1!
+    const res2 = await loader2.fetch("https://app.devin.ai/api/v1/messages", {
+      method: "POST",
+      body: JSON.stringify({ model: "claude-opus-5.6-fast", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(res2.status, 200);
+    const body2 = await res2.json();
+    assert.equal(body2.content[0].text, "reply from org_account_two");
+
+    // Interleave Account #1 then Account #2 again: both clients must be pooled (zero closes, same instance reused).
+    const res1 = await loader1.fetch("https://app.devin.ai/api/v1/messages", {
+      method: "POST",
+      body: JSON.stringify({ model: "claude-opus-5.6-fast", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(res1.status, 200);
+    assert.equal((await res1.json()).content[0].text, "reply from org_account_one");
+
+    const res2Again = await loader2.fetch("https://app.devin.ai/api/v1/messages", {
+      method: "POST",
+      body: JSON.stringify({ model: "claude-opus-5.6-fast", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(res2Again.status, 200);
+    assert.equal(seenClients.length, 3);
+    assert.equal(seenClients[0].orgId, "org_account_two");
+    assert.equal(seenClients[1].orgId, "org_account_one");
+    assert.equal(seenClients[2].orgId, "org_account_two");
+    assert.equal(seenClients[0].instance, seenClients[2].instance);
+    assert.deepEqual(closedOrgs, []);
+
+    // provider.models must honor the scoped opts.auth passed by Magpie's host.
+    await classic.provider.models({}, { auth: account2 });
+    assert.deepEqual(modelListOrgs, [{ token: "tok_account_two", orgId: "org_account_two" }]);
+
+    // If Account #2 is signed out later, loader2.fetch must return 401 and NEVER fall back to Account #1.
+    account2 = null;
+    const res2SignedOut = await loader2.fetch("https://app.devin.ai/api/v1/messages", {
+      method: "POST",
+      body: JSON.stringify({ model: "claude-opus-5.6-fast", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(res2SignedOut.status, 401);
+  } finally {
+    DevinCloudClient.prototype.chatBridged = origChatBridged;
+    DevinCloudClient.prototype.listModels = origListModels;
+    DevinCloudClient.prototype.close = origClose;
+    invalidateClient();
+    if (prevAuth === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_AUTH_FILE;
+    else process.env.MAGPIE_DEVIN_CLOUD_AUTH_FILE = prevAuth;
+    if (prevToken === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_TOKEN;
+    else process.env.MAGPIE_DEVIN_CLOUD_TOKEN = prevToken;
+    if (prevOrg === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_ORG_ID;
+    else process.env.MAGPIE_DEVIN_CLOUD_ORG_ID = prevOrg;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("resolveCredential looks up orgId for manual session-token sign-in without mixing stored first-account orgId", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-dc-manual-"));
+  const authFile = path.join(tmpDir, "plugin-auth.json");
+  const prevAuth = process.env.MAGPIE_DEVIN_CLOUD_AUTH_FILE;
+  const prevToken = process.env.MAGPIE_DEVIN_CLOUD_TOKEN;
+  const prevOrg = process.env.MAGPIE_DEVIN_CLOUD_ORG_ID;
+
+  try {
+    delete process.env.MAGPIE_DEVIN_CLOUD_TOKEN;
+    delete process.env.MAGPIE_DEVIN_CLOUD_ORG_ID;
+    fs.writeFileSync(
+      authFile,
+      JSON.stringify({
+        "devin-cloud": { key: "tok_old", metadata: { orgId: "org_old" } },
+      }),
+    );
+    process.env.MAGPIE_DEVIN_CLOUD_AUTH_FILE = authFile;
+    invalidateClient();
+
+    let lookupCalls = 0;
+    const lookupAccount = async (key) => {
+      lookupCalls += 1;
+      if (key === "tok_manual_good") {
+        return { orgId: "org_manual_good", user: "manual@example.com · manual-org", plan: "Devin Free", teamId: "t1" };
+      }
+      return { orgId: "" };
+    };
+
+    const first = await resolveCredential(null, {
+      authRecord: { type: "api", key: "tok_manual_good" },
+      lookupAccount,
+    });
+    assert.equal(first.key, "tok_manual_good");
+    assert.equal(first.orgId, "org_manual_good");
+    assert.equal(lookupCalls, 1);
+
+    // Cached lookup must avoid repeating GetUserStatus for the same token.
+    const second = await resolveCredential(null, {
+      authRecord: { type: "api", key: "tok_manual_good" },
+      lookupAccount,
+    });
+    assert.equal(second.orgId, "org_manual_good");
+    assert.equal(lookupCalls, 1);
+
+    // Failed lookup must throw 401 rather than borrowing org_old from plugin-auth.json.
+    await assert.rejects(
+      () =>
+        resolveCredential(null, {
+          authRecord: { type: "api", key: "tok_manual_missing_org" },
+          lookupAccount,
+        }),
+      (err) => err.httpStatus === 401 && /organization id/i.test(err.message),
+    );
+  } finally {
+    invalidateClient();
+    if (prevAuth === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_AUTH_FILE;
+    else process.env.MAGPIE_DEVIN_CLOUD_AUTH_FILE = prevAuth;
+    if (prevToken === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_TOKEN;
+    else process.env.MAGPIE_DEVIN_CLOUD_TOKEN = prevToken;
+    if (prevOrg === undefined) delete process.env.MAGPIE_DEVIN_CLOUD_ORG_ID;
+    else process.env.MAGPIE_DEVIN_CLOUD_ORG_ID = prevOrg;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("fetchDevinUsage surfaces negative and positive overage balances as well as user label", async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    let mockOverage = "-147550";
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          userStatus: {
+            email: "alice@example.com",
+            teamsTier: "TEAMS_TIER_DEVIN_FREE",
+            planStatus: {
+              planInfo: {
+                billingStrategy: "BILLING_STRATEGY_QUOTA",
+                devinInfo: { accountDisplayName: "acme-ws" },
+              },
+              dailyQuotaRemainingPercent: 100,
+              weeklyQuotaRemainingPercent: 100,
+              overageBalanceMicros: mockOverage,
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+
+    const neg = await fetchDevinUsage("devin-session-token$test");
+    assert.equal(neg.user, "alice@example.com · acme-ws");
+    assert.equal(neg.plan, "Devin Free");
+    assert.deepEqual(
+      neg.windows.find((w) => w.name === "Balance"),
+      { name: "Balance", display: "-$0.15", aside: true },
+    );
+
+    mockOverage = "10000000";
+    const pos = await fetchDevinUsage("devin-session-token$test");
+    assert.deepEqual(
+      pos.windows.find((w) => w.name === "Balance"),
+      { name: "Balance", display: "$10.00", aside: true },
+    );
+
+    mockOverage = "0";
+    const zero = await fetchDevinUsage("devin-session-token$test");
+    assert.equal(zero.windows.find((w) => w.name === "Balance"), undefined);
+  } finally {
+    globalThis.fetch = origFetch;
   }
 });

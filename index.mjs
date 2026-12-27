@@ -21,7 +21,7 @@ import {
   readDevinPluginAuth,
   resolveCloudModel,
 } from "./cloud-client.mjs";
-import { browserSignIn, fetchDevinUsage, v2Credential } from "./devin-oauth.mjs";
+import { accountFromKey, browserSignIn, fetchDevinUsage, v2Credential } from "./devin-oauth.mjs";
 import {
   createTraceContext,
   estimateCanonicalInputTokens,
@@ -39,10 +39,13 @@ import {
 
 const PROVIDER_ID = "devin-cloud";
 const SSE_KEEPALIVE_MS = 10_000;
+const MAX_CACHED_CLIENTS = 8;
+const MAX_CACHED_ORG_LOOKUPS = 32;
 
 let pluginContext = null;
-let activeClient = null;
-let activeClientKey = "";
+let lastClient = null;
+const clientsByKey = new Map();
+const resolvedAccountByTokenHash = new Map();
 let currentConnection = undefined;
 
 function authFromResolved(value) {
@@ -53,8 +56,62 @@ function authFromResolved(value) {
   if (value.type === "oauth") key = value.access;
   else if (value.type === "key") key = value.key;
   else key = value.key || value.access || value.token;
-  if (typeof key !== "string" || !key) return null;
-  return { key, metadata: value.metadata && typeof value.metadata === "object" ? value.metadata : {} };
+  if (typeof key !== "string" || !key.trim()) return null;
+  return {
+    key: key.trim(),
+    metadata: value.metadata && typeof value.metadata === "object" ? { ...value.metadata } : {},
+  };
+}
+
+async function resolveOrgForKey(key, metadata = {}, lookupAccount = accountFromKey) {
+  let orgId = String(metadata?.orgId || "").trim();
+  const merged = { ...metadata };
+  if (orgId) return { orgId, metadata: merged };
+
+  const tokenHash = sha256(String(key));
+  const cached = resolvedAccountByTokenHash.get(tokenHash);
+  if (cached?.orgId) {
+    resolvedAccountByTokenHash.delete(tokenHash);
+    resolvedAccountByTokenHash.set(tokenHash, cached);
+    return {
+      orgId: cached.orgId,
+      metadata: {
+        ...(cached.user ? { email: cached.user } : {}),
+        ...(cached.plan ? { plan: cached.plan } : {}),
+        ...(cached.teamId ? { teamId: cached.teamId } : {}),
+        orgId: cached.orgId,
+        ...merged,
+      },
+    };
+  }
+
+  if (typeof lookupAccount === "function") {
+    try {
+      const lookedUp = await lookupAccount(key);
+      if (lookedUp?.orgId) {
+        if (resolvedAccountByTokenHash.size >= MAX_CACHED_ORG_LOOKUPS) {
+          const oldest = resolvedAccountByTokenHash.keys().next().value;
+          if (oldest !== undefined) resolvedAccountByTokenHash.delete(oldest);
+        }
+        resolvedAccountByTokenHash.set(tokenHash, lookedUp);
+        orgId = String(lookedUp.orgId).trim();
+        return {
+          orgId,
+          metadata: {
+            ...(lookedUp.user ? { email: lookedUp.user } : {}),
+            ...(lookedUp.plan ? { plan: lookedUp.plan } : {}),
+            ...(lookedUp.teamId ? { teamId: lookedUp.teamId } : {}),
+            orgId,
+            ...merged,
+          },
+        };
+      }
+    } catch {
+      // Handled by missing-orgId error below.
+    }
+  }
+
+  return { orgId: "", metadata: merged };
 }
 
 async function credentialFromIntegration(ctx, integrationID) {
@@ -69,7 +126,10 @@ async function credentialFromIntegration(ctx, integrationID) {
   }
 }
 
-export async function resolveCredential(ctx = pluginContext) {
+export async function resolveCredential(
+  ctx = pluginContext,
+  { authRecord = null, getAuth = null, lookupAccount = accountFromKey } = {},
+) {
   const envToken = (process.env.MAGPIE_DEVIN_CLOUD_TOKEN || "").trim();
   const envOrgId = (process.env.MAGPIE_DEVIN_CLOUD_ORG_ID || "").trim();
 
@@ -86,31 +146,84 @@ export async function resolveCredential(ctx = pluginContext) {
     return { key: envToken, orgId: envOrgId, metadata: { orgId: envOrgId } };
   }
 
+  // Prefer the account explicitly scoped to the current Magpie request
+  // (authRecord from provider.models or getAuth from auth.loader) before ever
+  // touching the global fallback in plugin-auth.json["devin-cloud"].
+  const hasExplicitScope =
+    authRecord !== null && authRecord !== undefined
+      ? true
+      : typeof getAuth === "function";
+  let scopedRaw = authRecord;
+  if (!scopedRaw && typeof getAuth === "function") {
+    try {
+      scopedRaw = await getAuth();
+    } catch {
+      scopedRaw = null;
+    }
+  }
+  const scopedAuth = authFromResolved(scopedRaw);
+  if (scopedAuth) {
+    let orgId = envOrgId || String(scopedAuth.metadata?.orgId || "").trim();
+    let metadata = { ...scopedAuth.metadata };
+    if (!orgId) {
+      const looked = await resolveOrgForKey(scopedAuth.key, metadata, lookupAccount);
+      orgId = looked.orgId;
+      metadata = looked.metadata;
+    }
+    if (!orgId) {
+      const err = new Error(
+        "Devin Cloud: no Devin organization id was found for this sign-in. Re-sign in or set MAGPIE_DEVIN_CLOUD_ORG_ID.",
+      );
+      err.httpStatus = 401;
+      throw err;
+    }
+    return { key: scopedAuth.key, orgId, metadata: { ...metadata, orgId } };
+  }
+  if (hasExplicitScope) {
+    const err = new Error(
+      "Devin Cloud: this account is not signed in. Re-sign in with `magpie plugin login devin-cloud`.",
+    );
+    err.httpStatus = 401;
+    throw err;
+  }
+
   const file = readDevinPluginAuth();
   const fileMeta = file?.metadata || {};
-  let key = "";
-  let orgId = envOrgId;
-  let metadata = { ...fileMeta };
 
   const auth = await credentialFromIntegration(ctx, PROVIDER_ID);
   if (auth) {
-    key = auth.key;
-    metadata = { ...fileMeta, ...auth.metadata };
-    if (!orgId && auth.metadata.orgId) orgId = auth.metadata.orgId;
+    const sameFileAccount = Boolean(file && file.key === auth.key);
+    let metadata = sameFileAccount ? { ...fileMeta, ...auth.metadata } : { ...auth.metadata };
+    let orgId = envOrgId || String(metadata.orgId || "").trim();
+    if (!orgId) {
+      const looked = await resolveOrgForKey(auth.key, metadata, lookupAccount);
+      orgId = looked.orgId;
+      metadata = looked.metadata;
+    }
+    if (!orgId) {
+      const err = new Error(
+        "Devin Cloud: no Devin organization id was found for the active Devin sign-in. Set MAGPIE_DEVIN_CLOUD_ORG_ID.",
+      );
+      err.httpStatus = 401;
+      throw err;
+    }
+    return { key: auth.key, orgId, metadata: { ...metadata, orgId } };
   }
 
-  if (!key && file) {
-    key = file.key;
-    metadata = { ...fileMeta, ...metadata };
-  }
-  if (!orgId) orgId = metadata.orgId || fileMeta.orgId || "";
-
-  if (!key) {
+  if (!file?.key) {
     const err = new Error(
       "Devin Cloud: sign in with `magpie plugin login devin-cloud` (browser OAuth), or set MAGPIE_DEVIN_CLOUD_TOKEN and MAGPIE_DEVIN_CLOUD_ORG_ID.",
     );
     err.httpStatus = 401;
     throw err;
+  }
+
+  let metadata = { ...fileMeta };
+  let orgId = envOrgId || String(metadata.orgId || "").trim();
+  if (!orgId) {
+    const looked = await resolveOrgForKey(file.key, metadata, lookupAccount);
+    orgId = looked.orgId;
+    metadata = looked.metadata;
   }
   if (!orgId) {
     const err = new Error(
@@ -119,35 +232,63 @@ export async function resolveCredential(ctx = pluginContext) {
     err.httpStatus = 401;
     throw err;
   }
-  return { key, orgId, metadata };
+  return { key: file.key, orgId, metadata: { ...metadata, orgId } };
 }
 
-function invalidateClient() {
-  try {
-    if (activeClient?._scopeFingerprint) {
-      clearScopedModels(activeClient._scopeFingerprint);
+export function invalidateClient(targetKey = "") {
+  if (targetKey) {
+    const existing = clientsByKey.get(targetKey);
+    clientsByKey.delete(targetKey);
+    if (existing) {
+      try {
+        if (existing._scopeFingerprint) clearScopedModels(existing._scopeFingerprint);
+        existing.close();
+      } catch {
+        // ignore
+      }
+      if (lastClient === existing) lastClient = null;
     }
-    activeClient?.close();
-  } catch {
-    // ignore
+    return;
   }
-  activeClient = null;
-  activeClientKey = "";
+  for (const client of clientsByKey.values()) {
+    try {
+      if (client?._scopeFingerprint) {
+        clearScopedModels(client._scopeFingerprint);
+      }
+      client?.close();
+    } catch {
+      // ignore
+    }
+  }
+  clientsByKey.clear();
+  resolvedAccountByTokenHash.clear();
+  lastClient = null;
 }
 
 function getClient(credential) {
   const url = process.env.MAGPIE_DEVIN_CLOUD_URL || ACP_URL;
   const key = `${credential.orgId}\u0000${credential.key}\u0000${url}`;
-  if (!activeClient || activeClientKey !== key) {
-    invalidateClient();
-    activeClient = new DevinCloudClient({
-      token: credential.key,
-      orgId: credential.orgId,
-      url,
-    });
-    activeClientKey = key;
+  const existing = clientsByKey.get(key);
+  if (existing) {
+    // Refresh LRU order without tearing down concurrent multi-account sockets.
+    clientsByKey.delete(key);
+    clientsByKey.set(key, existing);
+    lastClient = existing;
+    return existing;
   }
-  return activeClient;
+  while (clientsByKey.size >= MAX_CACHED_CLIENTS) {
+    const oldestKey = clientsByKey.keys().next().value;
+    if (oldestKey === undefined) break;
+    invalidateClient(oldestKey);
+  }
+  const client = new DevinCloudClient({
+    token: credential.key,
+    orgId: credential.orgId,
+    url,
+  });
+  clientsByKey.set(key, client);
+  lastClient = client;
+  return client;
 }
 
 export function thinkingExposureMode() {
@@ -272,7 +413,7 @@ function anthropicFinish(stopReason, hasToolCalls = false) {
   return "end_turn";
 }
 
-function modelInfos(models = activeClient ? getKnownCloudModels(activeClient._scopeFingerprint) : CLOUD_MODELS) {
+function modelInfos(models = lastClient ? getKnownCloudModels(lastClient._scopeFingerprint) : CLOUD_MODELS) {
   const allowTools = toolsEnabled();
   return models.map((model) => ({
     id: model.id,
@@ -306,7 +447,7 @@ function modelInfos(models = activeClient ? getKnownCloudModels(activeClient._sc
 }
 
 function createCloudLanguageModel(modelID) {
-  const initialSpec = resolveCloudModel(modelID, activeClient?._scopeFingerprint || "");
+  const initialSpec = resolveCloudModel(modelID, lastClient?._scopeFingerprint || "");
 
   return {
     specificationVersion: "v3",
@@ -589,7 +730,7 @@ function thinkingSignature(text) {
   return Buffer.from(`dc:${sha256(String(text || "")).slice(0, 24)}`).toString("base64");
 }
 
-export async function classicFetch(input, init = {}) {
+export async function classicFetch(input, init = {}, options = {}) {
   const url =
     typeof input === "string" ? input : input instanceof URL ? input.href : input?.url;
   let pathname = "";
@@ -647,7 +788,11 @@ export async function classicFetch(input, init = {}) {
   let credential;
   let client;
   try {
-    credential = await resolveCredential();
+    credential = await resolveCredential(pluginContext, {
+      getAuth: options?.getAuth,
+      authRecord: options?.authRecord,
+      lookupAccount: options?.lookupAccount,
+    });
     client = getClient(credential);
   } catch (error) {
     return errorResponse(401, error.message, isAnthropic);
@@ -1156,9 +1301,15 @@ export async function classicFetch(input, init = {}) {
   });
 }
 
-async function resolveClassicModels() {
+async function resolveClassicModels(opts = {}) {
   try {
-    const credential = await resolveCredential();
+    const hasScopedAuth = Boolean(opts && Object.prototype.hasOwnProperty.call(opts, "auth"));
+    if (hasScopedAuth && !opts.auth) {
+      return classicModels(CLOUD_MODELS);
+    }
+    const credential = await resolveCredential(pluginContext, {
+      authRecord: hasScopedAuth ? opts.auth : null,
+    });
     const client = getClient(credential);
     const live = await client.listModels();
     if (Array.isArray(live) && live.length > 0) {
@@ -1177,50 +1328,31 @@ async function classicPlugin(_input = {}, _options = {}) {
       async loader(getAuth) {
         let credential = null;
         try {
-          credential = await resolveCredential();
+          credential = await resolveCredential(pluginContext, { getAuth });
         } catch {
           credential = null;
         }
-        if (!credential?.key || !credential?.orgId) {
-          try {
-            const stored = await getAuth();
-            const key =
-              stored?.type === "oauth"
-                ? stored.access
-                : stored?.type === "key"
-                  ? stored.key
-                  : stored?.key || stored?.access;
-            if (key) {
-              const file = readDevinPluginAuth();
-              credential = {
-                key,
-                orgId: stored?.metadata?.orgId || file?.metadata?.orgId,
-              };
-            }
-          } catch {
-            // Fall through to Magpie's existing Devin sign-in.
-          }
+        let apiKey = credential?.key || "";
+        if (!apiKey && typeof getAuth === "function") {
+          const stored = await getAuth().catch(() => null);
+          apiKey = authFromResolved(stored)?.key || "";
         }
-        if (!credential?.key || !credential?.orgId) credential = await resolveCredential();
-        if (!credential?.key || !credential?.orgId) return {};
+        if (!apiKey) return {};
         return {
           baseURL: "https://app.devin.ai/api/v1",
-          apiKey: credential.key,
+          apiKey,
           async fetch(input, init = {}) {
-            return classicFetch(input, init);
+            return classicFetch(input, init, { getAuth });
           },
         };
       },
       async usage(getAuth) {
         try {
-          const stored = await getAuth?.().catch(() => null);
-          let key =
-            stored?.type === "oauth"
-              ? stored.access
-              : stored?.type === "key"
-                ? stored.key
-                : stored?.key || stored?.access || "";
-          if (!key) {
+          let key = "";
+          if (typeof getAuth === "function") {
+            const stored = await getAuth().catch(() => null);
+            key = authFromResolved(stored)?.key || "";
+          } else {
             const cred = await resolveCredential().catch(() => null);
             key = cred?.key || "";
           }
@@ -1248,8 +1380,8 @@ async function classicPlugin(_input = {}, _options = {}) {
     },
     provider: {
       id: PROVIDER_ID,
-      async models() {
-        return resolveClassicModels();
+      async models(_provider, opts) {
+        return resolveClassicModels(opts);
       },
     },
   };

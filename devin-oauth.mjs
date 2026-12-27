@@ -71,7 +71,25 @@ function tierName(tier) {
     .join(" ");
 }
 
-async function accountFromKey(key) {
+function userSummaryFromStatus(status) {
+  const base = String(status?.email || status?.name || "").trim();
+  const info = status?.planStatus?.planInfo ?? {};
+  const devin = info.devinInfo ?? {};
+  const org = String(devin.accountDisplayName || info.teamName || status?.teamName || "").trim();
+  const orgId = String(devin.orgId || status?.teamId || "").trim();
+  const teamId = String(status?.teamId || "").trim();
+  const named = org && org.toLowerCase() !== base.toLowerCase();
+  const user = named ? `${base} · ${org}` : base;
+  return {
+    user,
+    email: base,
+    plan: tierName(status?.teamsTier || info.teamsTier) || info.planName || "",
+    orgId,
+    teamId,
+  };
+}
+
+export async function accountFromKey(key) {
   const res = await fetch(SERVER + USER_STATUS, {
     method: "POST",
     headers: {
@@ -104,21 +122,7 @@ async function accountFromKey(key) {
   } catch {
     throw new Error("Devin account lookup returned invalid JSON");
   }
-  const base = String(status.email || status.name || "").trim();
-  const info = status.planStatus?.planInfo ?? {};
-  const devin = info.devinInfo ?? {};
-  const org = String(devin.accountDisplayName || info.teamName || status.teamName || "").trim();
-  const orgId = String(devin.orgId || status.teamId || "").trim();
-  const teamId = String(status.teamId || "").trim();
-  const named = org && org.toLowerCase() !== base.toLowerCase();
-  const user = named ? `${base} · ${org}` : base;
-  return {
-    user,
-    email: base,
-    plan: tierName(status.teamsTier || info.teamsTier) || info.planName || "",
-    orgId,
-    teamId,
-  };
+  return userSummaryFromStatus(status);
 }
 
 async function credentialForKey(key) {
@@ -302,15 +306,23 @@ export async function fetchDevinUsage(key) {
         ...(at > 0 ? { resetsAt: at } : {}),
       });
     }
-    const overageMicros = num(st.overageBalanceMicros);
-    if (overageMicros > 0) {
-      const dollars = (overageMicros / 1e6).toFixed(2);
-      windows.push({ name: "Balance", display: `$${dollars}`, aside: true });
+    const overageRaw = st.overageBalanceMicros;
+    const overageMicros = num(overageRaw);
+    if (
+      overageRaw !== undefined &&
+      overageRaw !== null &&
+      String(overageRaw).trim() !== "" &&
+      overageMicros !== 0
+    ) {
+      const sign = overageMicros < 0 ? "-" : "";
+      const dollars = (Math.abs(overageMicros) / 1e6).toFixed(2);
+      windows.push({ name: "Balance", display: `${sign}$${dollars}`, aside: true });
     }
+    const summary = userSummaryFromStatus(status);
     const out = { windows, signIn: "renewed" };
     if (st.planEnd) out.until = st.planEnd;
-    const plan = tierName(status.teamsTier || info.teamsTier) || info.planName || "";
-    if (plan) out.plan = plan;
+    if (summary.plan) out.plan = summary.plan;
+    if (summary.user) out.user = summary.user;
     return out;
   } catch (error) {
     return {
