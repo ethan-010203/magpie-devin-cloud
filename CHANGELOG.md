@@ -1,3 +1,10 @@
+## [0.8.13](https://github.com/ethan-010203/magpie-devin-cloud/compare/v0.8.12...v0.8.13) (2026-12-27)
+
+
+### Bug Fixes
+
+* isolate per-account credentials for Magpie multi-account routing and surface negative balances ([cdc458c](https://github.com/ethan-010203/magpie-devin-cloud/commit/cdc458c4949c830f4fac2db0890a364909bd7f59))
+
 ## [0.8.12](https://github.com/ethan-010203/magpie-devin-cloud/compare/v0.8.11...v0.8.12) (2026-12-25)
 
 
